@@ -51,3 +51,15 @@ if settings.DEBUG:
     def crash(payload: dict):
         """Kill the worker process instantly, like a power cut (used to demo crash recovery)."""
         os._exit(1)
+
+    @register("demo.crash_once")
+    def crash_once(payload: dict):
+        """Crash the worker on the first run only, then succeed when the job is retried."""
+        import tempfile
+
+        marker = os.path.join(tempfile.gettempdir(), f"taskqueue-crash-{payload.get('id', 'default')}")
+        if not os.path.exists(marker):
+            open(marker, "w").close()
+            os._exit(1)
+        os.remove(marker)
+        return {"recovered": True}
