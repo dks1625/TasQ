@@ -1,0 +1,207 @@
+"""Queue worker.
+
+Delivery is at-least-once, so everything here is written to be safe when a message
+arrives twice, late, or after the worker that owned it died. The database is the
+source of truth; the Redis message is only a "go look at this job" nudge.
+
+Message lifecycle:
+    XREADGROUP -> claim job in DB (queued -> running, lease) -> run handler
+               -> record result in DB (only if we still hold the lease) -> XACK
+
+A crash anywhere before XACK leaves the message in the Pending Entries List. After
+the visibility timeout another worker reclaims it (XAUTOCLAIM), sees the expired
+lease, fails that attempt (retry with backoff, or dead) and acks the message.
+"""
+import enum
+import json
+import logging
+import signal
+import time
+import uuid
+
+from django.conf import settings
+from django.db import transaction
+from django.utils import timezone
+from redis.exceptions import ResponseError
+
+from .models import Job
+
+logger = logging.getLogger(__name__)
+
+
+class Outcome(enum.Enum):
+    ACK = "ack"    # nothing more to do for this message
+    KEEP = "keep"  # leave it pending; look again after the visibility timeout
+
+
+class Worker:
+    def __init__(
+        self,
+        redis_client,
+        *,
+        consumer: str,
+        handlers: dict,
+        stream: str = None,
+        group: str = None,
+        batch_size: int = 10,
+        block_ms: int = 2000,
+        claim_idle_ms: int = None,
+        reclaim_interval: float = 5.0,
+    ):
+        self.redis = redis_client
+        self.consumer = consumer
+        self.handlers = handlers
+        self.stream = stream or settings.JOB_STREAM
+        self.group = group or settings.JOB_CONSUMER_GROUP
+        self.batch_size = batch_size
+        self.block_ms = block_ms
+        self.claim_idle_ms = (
+            claim_idle_ms
+            if claim_idle_ms is not None
+            else settings.JOB_VISIBILITY_TIMEOUT_SECONDS * 1000
+        )
+        self.reclaim_interval = reclaim_interval
+        self._stop = False
+
+    # --- lifecycle ------------------------------------------------------------
+    def install_signal_handlers(self) -> None:
+        """Ctrl+C / SIGTERM: finish the current job, then exit cleanly."""
+
+        def _request_stop(signum, frame):
+            logger.info("worker %s: stop requested, finishing current job", self.consumer)
+            self._stop = True
+
+        signal.signal(signal.SIGINT, _request_stop)
+        signal.signal(signal.SIGTERM, _request_stop)
+
+    def stop(self) -> None:
+        self._stop = True
+
+    def ensure_group(self) -> None:
+        try:
+            self.redis.xgroup_create(self.stream, self.group, id="0", mkstream=True)
+        except ResponseError as exc:
+            if "BUSYGROUP" not in str(exc):  # group already exists: fine
+                raise
+
+    def run(self, max_jobs=None) -> int:
+        """Main loop. Returns the number of messages handled."""
+        self.ensure_group()
+        handled = 0
+        last_reclaim = None
+        logger.info("worker %s listening on %s/%s", self.consumer, self.stream, self.group)
+        while not self._stop and (max_jobs is None or handled < max_jobs):
+            if last_reclaim is None or time.monotonic() - last_reclaim >= self.reclaim_interval:
+                handled += self._reclaim_stale()
+                last_reclaim = time.monotonic()
+                if max_jobs is not None and handled >= max_jobs:
+                    break
+            handled += self._read_new()
+        logger.info("worker %s stopped after %s messages", self.consumer, handled)
+        return handled
+
+    # --- reading --------------------------------------------------------------
+    def _read_new(self) -> int:
+        response = self.redis.xreadgroup(
+            self.group, self.consumer, {self.stream: ">"},
+            count=self.batch_size, block=self.block_ms,
+        )
+        handled = 0
+        for _stream, messages in response or []:
+            for message_id, fields in messages:
+                self._handle_message(message_id, fields)
+                handled += 1
+                if self._stop:
+                    return handled  # the rest stay pending and get reclaimed by others
+        return handled
+
+    def _reclaim_stale(self) -> int:
+        """Take over messages whose owner has been silent longer than the visibility timeout."""
+        result = self.redis.xautoclaim(
+            self.stream, self.group, self.consumer,
+            min_idle_time=self.claim_idle_ms, start_id="0-0", count=self.batch_size,
+        )
+        handled = 0
+        for message_id, fields in result[1]:
+            self._handle_message(message_id, fields)
+            handled += 1
+        return handled
+
+    def _handle_message(self, message_id, fields) -> None:
+        job_id = (fields or {}).get("job_id")
+        try:
+            outcome = self.process_delivery(job_id)
+        except Exception:
+            # e.g. database briefly unavailable: leave pending, it will be redelivered
+            logger.exception("worker %s: error handling message %s", self.consumer, message_id)
+            return
+        if outcome is Outcome.ACK:
+            self.redis.xack(self.stream, self.group, message_id)
+
+    # --- the interesting part: one delivery -------------------------------------
+    def process_delivery(self, job_id) -> Outcome:
+        try:
+            job_uuid = uuid.UUID(str(job_id))
+        except ValueError:
+            logger.warning("dropping message with invalid job id %r", job_id)
+            return Outcome.ACK
+
+        # 1. Claim the job (row lock makes this safe against concurrent workers).
+        with transaction.atomic():
+            job = Job.objects.select_for_update().filter(pk=job_uuid).first()
+            if job is None:
+                logger.warning("job %s not found; dropping message", job_uuid)
+                return Outcome.ACK
+            if job.status == Job.Status.RUNNING:
+                if job.locked_until is not None and job.locked_until <= timezone.now():
+                    # The previous owner never reported back: presume it crashed.
+                    job.fail("Lease expired: worker presumed crashed")
+                    logger.warning("job %s: lease expired, attempt %s failed", job.pk, job.attempts)
+                    return Outcome.ACK  # the relay re-queues it after backoff
+                return Outcome.KEEP  # someone is legitimately working on it
+            if job.status != Job.Status.QUEUED:
+                return Outcome.ACK  # duplicate delivery of a finished/failed job
+            job.start(self.consumer)
+            job_type, payload = job.job_type, job.payload
+
+        # 2. Run the handler outside any DB transaction (it may take a while).
+        logger.info("job %s (%s): attempt %s started", job_uuid, job_type, job.attempts)
+        try:
+            handler = self.handlers.get(job_type)
+            if handler is None:
+                raise LookupError(f"No handler registered for job type {job_type!r}")
+            result = handler(payload)
+        except Exception as exc:
+            self._record_failure(job_uuid, f"{type(exc).__name__}: {exc}")
+        else:
+            self._record_success(job_uuid, result)
+        return Outcome.ACK
+
+    # --- recording the outcome, only while we still own the lease -----------------
+    def _record_success(self, job_id, result) -> None:
+        def apply(job):
+            try:
+                json.dumps(result)
+            except (TypeError, ValueError):
+                job.fail("Handler returned a result that is not JSON-serialisable")
+                return
+            job.succeed(result)
+
+        if self._finalize(job_id, apply):
+            logger.info("job %s: succeeded", job_id)
+
+    def _record_failure(self, job_id, error: str) -> None:
+        if self._finalize(job_id, lambda job: job.fail(error)):
+            logger.warning("job %s: attempt failed (%s)", job_id, error)
+
+    def _finalize(self, job_id, apply) -> bool:
+        with transaction.atomic():
+            job = Job.objects.select_for_update().get(pk=job_id)
+            if job.status != Job.Status.RUNNING or job.locked_by != self.consumer:
+                logger.warning(
+                    "job %s: lease lost (status=%s owner=%s); discarding our result",
+                    job_id, job.status, job.locked_by,
+                )
+                return False
+            apply(job)
+            return True

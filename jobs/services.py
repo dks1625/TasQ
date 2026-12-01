@@ -129,3 +129,35 @@ def status_counts() -> dict:
     for row in Job.objects.values("status").annotate(n=Count("id")):
         counts[row["status"]] = row["n"]
     return counts
+
+
+def relay_due_jobs(*, limit: int = 100) -> tuple:
+    """One relay sweep. Returns (promoted, published).
+
+    1. failed jobs whose backoff has elapsed go back to `queued` (retry);
+    2. every due `queued` job that has not reached the broker yet is published.
+
+    Step 2 is what makes broker outages and crashed-before-publish requests safe:
+    the database row is the durable record, publishing is retried until it works.
+    A job may occasionally be published twice (at-least-once); workers tolerate that.
+    """
+    now = timezone.now()
+
+    with transaction.atomic():
+        failed_due = list(
+            Job.objects.select_for_update(skip_locked=True)
+            .filter(status=Job.Status.FAILED, run_at__lte=now)
+            .order_by("run_at")[:limit]
+        )
+        for job in failed_due:
+            job.requeue()
+
+    to_publish = list(
+        Job.objects.filter(
+            status=Job.Status.QUEUED, enqueued_at__isnull=True, run_at__lte=now
+        )
+        .order_by("-priority", "run_at")
+        .values_list("pk", flat=True)[:limit]
+    )
+    published = sum(1 for pk in to_publish if publish_if_due(pk))
+    return len(failed_due), published

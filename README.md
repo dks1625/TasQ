@@ -9,8 +9,8 @@ with retries, backoff, a dead state, and idempotent submission.
 ## Status
 
 - [x] **Part 1 - Django API**: job model + state machine, idempotent submission, retry/backoff logic, OpenAPI docs, admin, tests
-- [ ] Part 2 - Redis Streams publisher + consumer-group workers (acks, visibility timeout)
-- [ ] Part 3 - Scheduler (outbox relay, delayed jobs, retry promotion, stuck-job reclaim)
+- [x] **Part 2 - Redis Streams publisher + consumer-group workers**: acks, leases (visibility timeout), crash recovery, graceful shutdown, basic relay loop
+- [ ] Part 3 - Production scheduler (leader election, cron-style schedules, dead-job requeue API)
 - [ ] Part 4 - Priorities and per-client rate limiting
 - [ ] Part 5 - Prometheus metrics + Grafana dashboard
 - [ ] Part 6 - Docker Compose for the full stack, GitHub Actions CI, load + chaos tests, benchmarks
@@ -55,6 +55,36 @@ set POSTGRES_DB=taskqueue
 python manage.py migrate
 ```
 
+## Run the full pipeline (API + Redis + worker + relay)
+
+Open **four** terminals in the project folder (each: `.venv\Scripts\activate`, then `call scripts\env.bat`).
+
+```bat
+docker compose up -d                  :: once: PostgreSQL + Redis
+python manage.py migrate              :: once
+python manage.py runserver            :: terminal 1: API
+python manage.py run_worker           :: terminal 2: worker (start more to scale out)
+python manage.py run_relay            :: terminal 3: retries + broker-outage recovery
+```
+
+Submit jobs from Swagger (`/api/docs/`) or curl, then watch terminal 2 and `GET /api/v1/jobs/stats/`:
+
+| `job_type` | Behaviour |
+|---|---|
+| `demo.echo` | Succeeds immediately |
+| `demo.sleep` | Sleeps `payload.seconds` |
+| `demo.flaky` | Fails randomly (`payload.failure_rate`) so you can watch retries |
+| `demo.fail` | Always fails: retries, then `dead` |
+| `demo.crash` | Kills the worker process (debug only): watch the job recover after the lease expires |
+
+## How a job flows
+
+1. `POST /jobs/` writes the row (`queued`) and, after commit, publishes the id to a Redis Stream.
+2. A worker in the consumer group reads it, locks the row, moves it to `running` and takes a lease.
+3. The handler runs. The result is saved **only if the worker still holds the lease**, then the message is ACKed.
+4. On error: `failed` with a backoff `run_at` (or `dead` if attempts are used up). The relay promotes it back to `queued` and republishes.
+5. If a worker dies mid-job, its message stays pending. After the visibility timeout another worker reclaims it, sees the expired lease, fails that attempt and the normal retry path takes over.
+
 ## API
 
 | Method | Path | Purpose |
@@ -79,7 +109,17 @@ curl -X POST http://localhost:8000/api/v1/jobs/ -H "Content-Type: application/js
 | Retry backoff with full jitter | Avoids synchronized retry storms |
 | Broker behind a tiny `JobPublisher` interface | Redis can be swapped in without touching the API |
 | Partial index on unpublished jobs | Scheduler scans stay cheap as the table grows |
+| Redis Streams + consumer groups | Messages stay pending until ACKed, so a crashed worker cannot lose a job |
+| Postgres is the source of truth, Redis only carries ids | Broker state can be lost or duplicated without corrupting job state |
+| Result saved only if the worker still owns the lease | A slow "zombie" worker cannot overwrite the outcome of the worker that took over |
+| ACK after the DB commit | A crash in between causes a harmless redelivery, never a lost result |
 | Django 5.2 LTS | Long-term support, stable upgrade path |
+
+## Known limitations (on the roadmap)
+
+- No lease heartbeat yet: `JOB_VISIBILITY_TIMEOUT_SECONDS` must exceed your longest job.
+- One relay process is assumed (a second one is safe but wasteful; leader election comes in Part 3).
+- Priorities are stored and used for relay ordering, but there is a single stream (Part 4 adds priority lanes).
 
 ## Layout
 
@@ -88,7 +128,12 @@ config/            Django project (settings from env vars)
 jobs/models.py     Job model + state machine
 jobs/backoff.py    Exponential backoff with jitter (pure function)
 jobs/services.py   create_job (idempotent), publish_if_due, stats
-jobs/queue.py      Publisher interface (Redis implementation comes next)
+jobs/queue.py      Publisher interface
+jobs/redis_queue.py  Redis Streams publisher
+jobs/worker.py     Worker: claim, run, record, ack, crash recovery
+jobs/handlers.py   Job handler registry + demo handlers
+jobs/management/   run_worker, run_relay commands
+scripts/env.bat    Windows helper: point a terminal at Postgres + Redis
 jobs/views.py      REST API
 jobs/tests/        Unit + API tests
 ```

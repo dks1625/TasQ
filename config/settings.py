@@ -110,6 +110,11 @@ JOB_BACKOFF_BASE_SECONDS = 2
 JOB_BACKOFF_CAP_SECONDS = 300
 JOB_VISIBILITY_TIMEOUT_SECONDS = 60
 
+# --- Redis (broker) -----------------------------------------------------------
+REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
+JOB_STREAM = os.environ.get("JOB_STREAM", "taskqueue:jobs")
+JOB_CONSUMER_GROUP = os.environ.get("JOB_CONSUMER_GROUP", "workers")
+
 LOGGING = {
     "version": 1,
     "disable_existing_loggers": False,
