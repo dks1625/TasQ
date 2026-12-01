@@ -1,0 +1,90 @@
+from django.db import connection
+from django.http import JsonResponse
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import OpenApiParameter, extend_schema
+from rest_framework import mixins, status, viewsets
+from rest_framework.decorators import action
+from rest_framework.exceptions import ValidationError
+from rest_framework.response import Response
+
+from . import services
+from .models import Job
+from .serializers import JobCreateSerializer, JobSerializer
+
+IDEMPOTENCY_HEADER = OpenApiParameter(
+    name="Idempotency-Key",
+    type=OpenApiTypes.STR,
+    location=OpenApiParameter.HEADER,
+    required=False,
+    description=(
+        "Reuse the same key to safely retry a request. A replay returns the original "
+        "job (200). Reusing a key with a different body returns 409."
+    ),
+)
+
+
+class JobViewSet(
+    mixins.CreateModelMixin,
+    mixins.ListModelMixin,
+    mixins.RetrieveModelMixin,
+    viewsets.GenericViewSet,
+):
+    def get_serializer_class(self):
+        return JobCreateSerializer if self.action == "create" else JobSerializer
+
+    def get_queryset(self):
+        qs = Job.objects.all()
+        params = self.request.query_params
+        status_filter = params.get("status")
+        if status_filter:
+            if status_filter not in Job.Status.values:
+                raise ValidationError(
+                    {"status": f"Must be one of: {', '.join(Job.Status.values)}"}
+                )
+            qs = qs.filter(status=status_filter)
+        if params.get("job_type"):
+            qs = qs.filter(job_type=params["job_type"])
+        return qs
+
+    @extend_schema(
+        request=JobCreateSerializer,
+        responses={201: JobSerializer, 200: JobSerializer},
+        parameters=[IDEMPOTENCY_HEADER],
+    )
+    def create(self, request, *args, **kwargs):
+        serializer = JobCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        key = request.headers.get("Idempotency-Key")
+        if key is not None:
+            key = key.strip()
+            if not key or len(key) > 255:
+                raise ValidationError({"Idempotency-Key": "Must be 1-255 characters."})
+
+        try:
+            result = services.create_job(**serializer.validated_data, idempotency_key=key)
+        except services.IdempotencyConflict:
+            return Response(
+                {"detail": "Idempotency-Key was already used with a different request body."},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        data = JobSerializer(result.job).data
+        if result.created:
+            return Response(data, status=status.HTTP_201_CREATED)
+        return Response(data, status=status.HTTP_200_OK, headers={"Idempotent-Replayed": "true"})
+
+    @extend_schema(responses={200: OpenApiTypes.OBJECT})
+    @action(detail=False, methods=["get"])
+    def stats(self, request):
+        counts = services.status_counts()
+        return Response({"total": sum(counts.values()), "by_status": counts})
+
+
+def healthz(request):
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT 1")
+    except Exception:
+        return JsonResponse({"status": "unhealthy"}, status=503)
+    return JsonResponse({"status": "ok"})
