@@ -12,7 +12,7 @@ with retries, backoff, a dead state, and idempotent submission.
 - [x] **Part 2 - Redis Streams publisher + consumer-group workers**: acks, leases (visibility timeout), crash recovery, graceful shutdown, basic relay loop
 - [x] **Part 3 - Safe multi-relay + operations**: advisory-lock mutual exclusion between relays, republish of messages Redis lost, stream cleanup, dead-job retry API
 - [ ] Part 3b (optional) - Recurring / cron-style schedules
-- [ ] Part 4 - Priorities and per-client rate limiting
+- [x] **Part 4 - Priorities and per-client rate limiting**: priority-specific Redis streams, API-key clients, client-scoped job access, configurable per-client throttling
 - [ ] Part 5 - Prometheus metrics + Grafana dashboard
 - [ ] Part 6 - Docker Compose for the full stack, GitHub Actions CI, load + chaos tests, benchmarks
 
@@ -30,6 +30,28 @@ stateDiagram-v2
 
 Illegal moves raise `InvalidTransition`. The database also enforces
 `attempts <= max_attempts` and one job per `Idempotency-Key`.
+
+## Part 4: clients, priorities and rate limits
+
+Create a client after migrations. The generated API key is displayed once; store it securely:
+
+```bat
+python manage.py create_api_client "Acme" --rate-limit 120
+```
+
+Send the key with every API request using `X-API-Key`. Jobs are scoped to their
+owning client, and that client's `rate_limit_per_minute` controls API request
+throttling. Configure a shared Django Redis cache before running multiple API
+processes; the default local-memory cache is only suitable for single-process
+development.
+
+Priority lanes:
+- `priority=10` (high) -> `taskqueue:jobs:high`
+- `priority=5` (normal) -> `taskqueue:jobs`
+- `priority=0` (low) -> `taskqueue:jobs:low`
+
+Workers consume high, normal, then low streams. Priority is best-effort scheduling:
+a job already running is not pre-empted.
 
 ## Quick start (Windows cmd; on macOS/Linux use `source .venv/bin/activate`)
 
@@ -97,7 +119,7 @@ Submit jobs from Swagger (`/api/docs/`) or curl, then watch terminal 2 and `GET 
 | POST | `/api/v1/jobs/{id}/retry/` | Send a `dead` job back to the queue with fresh attempts (`409` if it is not dead) |
 
 ```bat
-curl -X POST http://localhost:8000/api/v1/jobs/ -H "Content-Type: application/json" -H "Idempotency-Key: demo-1" -d "{\"job_type\":\"demo\",\"payload\":{\"n\":1},\"priority\":10}"
+curl -X POST http://localhost:8000/api/v1/jobs/ -H "X-API-Key: YOUR_API_KEY" -H "Content-Type: application/json" -H "Idempotency-Key: demo-1" -d "{\"job_type\":\"demo\",\"payload\":{\"n\":1},\"priority\":10}"
 ```
 
 ## Design decisions
@@ -137,6 +159,8 @@ jobs/redis_queue.py  Redis Streams publisher
 jobs/locking.py    Advisory lock so only one relay sweeps at a time
 jobs/worker.py     Worker: claim, run, record, ack, crash recovery
 jobs/handlers.py   Job handler registry + demo handlers
+jobs/auth.py       API-key authentication
+jobs/throttling.py Per-client rate limits
 jobs/management/   run_worker, run_relay commands
 scripts/env.bat    Windows helper: point a terminal at Postgres + Redis
 jobs/views.py      REST API
