@@ -90,7 +90,7 @@ class JobViewSet(
     @extend_schema(responses={200: OpenApiTypes.OBJECT})
     @action(detail=False, methods=["get"])
     def stats(self, request):
-        counts = services.status_counts()
+        counts = services.status_counts(client_id=str(request.user.pk))
         return Response({"total": sum(counts.values()), "by_status": counts})
 
 
