@@ -12,7 +12,7 @@ with retries, backoff, a dead state, and idempotent submission.
 - [x] **Part 2 - Redis Streams publisher + consumer-group workers**: acks, leases (visibility timeout), crash recovery, graceful shutdown, basic relay loop
 - [x] **Part 3 - Safe multi-relay + operations**: advisory-lock mutual exclusion between relays, republish of messages Redis lost, stream cleanup, dead-job retry API
 - [ ] Part 3b (optional) - Recurring / cron-style schedules
-- [x] **Part 4 - Priorities and per-client rate limiting**: priority-specific Redis streams, API-key clients, client-scoped job access, configurable per-client throttling
+- [ ] **Part 4 - Priorities and per-client rate limiting**: priority-specific Redis streams, API-key clients, client-scoped job access, configurable per-client throttling
 - [ ] Part 5 - Prometheus metrics + Grafana dashboard
 - [ ] Part 6 - Docker Compose for the full stack, GitHub Actions CI, load + chaos tests, benchmarks
 
