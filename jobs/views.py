@@ -33,7 +33,7 @@ class JobViewSet(
         return JobCreateSerializer if self.action == "create" else JobSerializer
 
     def get_queryset(self):
-        qs = Job.objects.all()
+        qs = Job.objects.filter(client_id=str(self.request.user.pk))
         params = self.request.query_params
         status_filter = params.get("status")
         if status_filter:
@@ -62,7 +62,7 @@ class JobViewSet(
                 raise ValidationError({"Idempotency-Key": "Must be 1-255 characters."})
 
         try:
-            result = services.create_job(**serializer.validated_data, idempotency_key=key)
+            result = services.create_job(**serializer.validated_data, idempotency_key=key, client_id=str(request.user.pk))
         except services.IdempotencyConflict:
             return Response(
                 {"detail": "Idempotency-Key was already used with a different request body."},
