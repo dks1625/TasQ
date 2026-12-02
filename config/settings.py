@@ -90,6 +90,7 @@ REST_FRAMEWORK = {
     "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
     "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
     "PAGE_SIZE": 50,
+    "DEFAULT_THROTTLE_RATES": {"client": "60/minute"},
     # API is open for now; API-key auth + per-client rate limits come with the
     # "fairness" phase of the roadmap.
     "DEFAULT_PERMISSION_CLASSES": ["jobs.auth.HasValidAPIKey"],
@@ -129,3 +130,7 @@ LOGGING = {
     "handlers": {"console": {"class": "logging.StreamHandler"}},
     "loggers": {"jobs": {"handlers": ["console"], "level": "INFO"}},
 }
+
+# Development cache fallback. Use django.core.cache.backends.redis.RedisCache with
+# REDIS_URL in multi-process deployments so all API instances share rate counters.
+CACHES = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache", "LOCATION": "tasq-rate-limits"}}
