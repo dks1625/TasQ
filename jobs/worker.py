@@ -51,7 +51,8 @@ class Worker:
         self.redis = redis_client
         self.consumer = consumer
         self.handlers = handlers
-        self.stream = stream or settings.JOB_STREAM
+        self.streams = (stream,) if stream else tuple(getattr(settings, "JOB_PRIORITY_STREAMS", (settings.JOB_STREAM,)))
+        self.stream = self.streams[0]
         self.group = group or settings.JOB_CONSUMER_GROUP
         self.batch_size = batch_size
         self.block_ms = block_ms
@@ -79,7 +80,13 @@ class Worker:
 
     def ensure_group(self) -> None:
         try:
-            self.redis.xgroup_create(self.stream, self.group, id="0", mkstream=True)
+            for stream_name in self.streams:
+                try:
+                    self.redis.xgroup_create(stream_name, self.group, id="0", mkstream=True)
+                except ResponseError as exc:
+                    if "BUSYGROUP" not in str(exc):
+                        raise
+            return
         except ResponseError as exc:
             if "BUSYGROUP" not in str(exc):  # group already exists: fine
                 raise
@@ -103,13 +110,13 @@ class Worker:
     # --- reading --------------------------------------------------------------
     def _read_new(self) -> int:
         response = self.redis.xreadgroup(
-            self.group, self.consumer, {self.stream: ">"},
+            self.group, self.consumer, {stream_name: ">" for stream_name in self.streams},
             count=self.batch_size, block=self.block_ms,
         )
         handled = 0
         for _stream, messages in response or []:
             for message_id, fields in messages:
-                self._handle_message(message_id, fields)
+                self._handle_message(stream_name, message_id, fields)
                 handled += 1
                 if self._stop:
                     return handled  # the rest stay pending and get reclaimed by others
@@ -117,17 +124,18 @@ class Worker:
 
     def _reclaim_stale(self) -> int:
         """Take over messages whose owner has been silent longer than the visibility timeout."""
-        result = self.redis.xautoclaim(
-            self.stream, self.group, self.consumer,
-            min_idle_time=self.claim_idle_ms, start_id="0-0", count=self.batch_size,
-        )
         handled = 0
-        for message_id, fields in result[1]:
-            self._handle_message(message_id, fields)
-            handled += 1
+        for stream_name in self.streams:
+            result = self.redis.xautoclaim(
+                stream_name, self.group, self.consumer,
+                min_idle_time=self.claim_idle_ms, start_id="0-0", count=self.batch_size,
+            )
+            for message_id, fields in result[1]:
+                self._handle_message(stream_name, message_id, fields)
+                handled += 1
         return handled
 
-    def _handle_message(self, message_id, fields) -> None:
+    def _handle_message(self, stream_name, message_id, fields) -> None:
         job_id = (fields or {}).get("job_id")
         try:
             outcome = self.process_delivery(job_id)
@@ -139,8 +147,8 @@ class Worker:
             # ACK clears the pending entry; XDEL removes the message itself so the stream
             # does not grow forever. Only acknowledged messages are ever deleted.
             pipe = self.redis.pipeline()
-            pipe.xack(self.stream, self.group, message_id)
-            pipe.xdel(self.stream, message_id)
+            pipe.xack(stream_name, self.group, message_id)
+            pipe.xdel(stream_name, message_id)
             pipe.execute()
 
     # --- the interesting part: one delivery -------------------------------------
