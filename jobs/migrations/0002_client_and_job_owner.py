@@ -19,13 +19,13 @@ class Migration(migrations.Migration):
                 ("created_at", models.DateTimeField(auto_now_add=True)),
             ],
         ),
-        migrations.AddConstraint(
-            model_name="job",
-            constraint=models.UniqueConstraint(condition=models.Q(("idempotency_key__isnull", False)), fields=("client_id", "idempotency_key"), name="uniq_client_job_idempotency_key"),
-        ),
         migrations.AddField(
             model_name="job",
             name="client_id",
             field=models.CharField(blank=True, db_index=True, max_length=36, null=True),
+        ),
+        migrations.AddConstraint(
+            model_name="job",
+            constraint=models.UniqueConstraint(condition=models.Q(("idempotency_key__isnull", False)), fields=("client_id", "idempotency_key"), name="uniq_client_job_idempotency_key"),
         ),
     ]
