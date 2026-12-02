@@ -5,7 +5,7 @@ from jobs.redis_queue import RedisStreamPublisher
 
 
 class PriorityRoutingTests(TestCase):
-    @override_settings(JOB_STREAM="tasq:test")
+    @override_settings(JOB_STREAM="tasq:test", JOB_STREAM_HIGH="tasq:test:high", JOB_STREAM_LOW="tasq:test:low")
     def test_publisher_routes_each_priority_to_its_lane(self):
         class FakeRedis:
             def __init__(self):
