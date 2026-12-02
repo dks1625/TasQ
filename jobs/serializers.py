@@ -26,7 +26,7 @@ class JobSerializer(serializers.ModelSerializer):
     class Meta:
         model = Job
         fields = [
-            "id", "job_type", "payload", "status", "priority", "attempts",
+            "id", "client_id", "job_type", "payload", "status", "priority", "attempts",
             "max_attempts", "run_at", "result", "error", "idempotency_key",
             "created_at", "updated_at", "started_at", "finished_at",
         ]
