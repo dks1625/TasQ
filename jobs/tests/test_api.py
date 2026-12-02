@@ -1,11 +1,11 @@
 from datetime import timedelta
 
-from django.test import override_settings
+import hashlib\n\nfrom django.test import override_settings
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework.test import APITestCase
 
-from jobs.models import Job
+from jobs.models import Client, Job
 from jobs.tests.helpers import RecordingPublisher
 
 
