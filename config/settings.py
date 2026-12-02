@@ -92,7 +92,9 @@ REST_FRAMEWORK = {
     "PAGE_SIZE": 50,
     # API is open for now; API-key auth + per-client rate limits come with the
     # "fairness" phase of the roadmap.
-    "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.AllowAny"],
+    "DEFAULT_PERMISSION_CLASSES": ["jobs.auth.HasValidAPIKey"],
+    "DEFAULT_AUTHENTICATION_CLASSES": ["jobs.auth.APIKeyAuthentication"],
+    "DEFAULT_THROTTLE_CLASSES": ["jobs.throttling.ClientRateThrottle"],
 }
 
 SPECTACULAR_SETTINGS = {
@@ -113,6 +115,9 @@ JOB_VISIBILITY_TIMEOUT_SECONDS = 60
 # --- Redis (broker) -----------------------------------------------------------
 REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
 JOB_STREAM = os.environ.get("JOB_STREAM", "taskqueue:jobs")
+JOB_STREAM_HIGH = os.environ.get("JOB_STREAM_HIGH", f"{JOB_STREAM}:high")
+JOB_STREAM_LOW = os.environ.get("JOB_STREAM_LOW", f"{JOB_STREAM}:low")
+JOB_PRIORITY_STREAMS = (JOB_STREAM_HIGH, JOB_STREAM, JOB_STREAM_LOW)
 JOB_CONSUMER_GROUP = os.environ.get("JOB_CONSUMER_GROUP", "workers")
 # A job that is still `queued` this long after being published is published again
 # (covers Redis losing messages). Duplicates are harmless, see jobs/worker.py.
