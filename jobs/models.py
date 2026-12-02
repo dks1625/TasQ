@@ -97,9 +97,9 @@ class Job(models.Model):
         ]
         constraints = [
             models.UniqueConstraint(
-                fields=["idempotency_key"],
+                fields=["client_id", "idempotency_key"],
                 condition=Q(idempotency_key__isnull=False),
-                name="uniq_job_idempotency_key",
+                name="uniq_client_job_idempotency_key",
             ),
             models.CheckConstraint(
                 condition=Q(attempts__lte=F("max_attempts")),
