@@ -1,6 +1,8 @@
 from datetime import timedelta
 
-import hashlib\n\nfrom django.test import override_settings
+import hashlib
+
+from django.test import override_settings
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework.test import APITestCase
@@ -13,6 +15,9 @@ from jobs.tests.helpers import RecordingPublisher
 class JobCreateApiTests(APITestCase):
     def setUp(self):
         RecordingPublisher.published.clear()
+        raw_key = "api-test-key"
+        Client.objects.create(name="api-test", api_key_hash=hashlib.sha256(raw_key.encode()).hexdigest())
+        self.client.credentials(HTTP_X_API_KEY=raw_key)
         self.list_url = reverse("job-list")
 
     def post(self, body, key=None):
@@ -80,6 +85,11 @@ class JobCreateApiTests(APITestCase):
 
 
 class JobReadApiTests(APITestCase):
+    def setUp(self):
+        raw_key = "read-test-key"
+        Client.objects.create(name="read-test", api_key_hash=hashlib.sha256(raw_key.encode()).hexdigest())
+        self.client.credentials(HTTP_X_API_KEY=raw_key)
+
     def test_retrieve_and_404(self):
         job = Job.objects.create(job_type="demo")
         ok = self.client.get(reverse("job-detail", args=[job.pk]))
@@ -129,6 +139,9 @@ class JobReadApiTests(APITestCase):
 class JobRetryApiTests(APITestCase):
     def setUp(self):
         RecordingPublisher.published.clear()
+        raw_key = "retry-test-key"
+        Client.objects.create(name="retry-test", api_key_hash=hashlib.sha256(raw_key.encode()).hexdigest())
+        self.client.credentials(HTTP_X_API_KEY=raw_key)
 
     def dead_job(self):
         job = Job.objects.create(job_type="t", max_attempts=1)
