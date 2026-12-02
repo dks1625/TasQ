@@ -58,6 +58,7 @@ def create_job(
     max_attempts=None,
     run_at=None,
     idempotency_key=None,
+    client_id=None,
 ) -> CreateResult:
     """Create a job exactly once per idempotency key.
 
@@ -80,6 +81,7 @@ def create_job(
         with transaction.atomic():
             job = Job.objects.create(
                 job_type=job_type,
+                client_id=client_id,
                 payload=payload,
                 priority=priority,
                 max_attempts=max_attempts,
