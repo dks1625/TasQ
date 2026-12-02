@@ -53,6 +53,7 @@ class Job(models.Model):
     ]
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    client_id = models.CharField(max_length=36, null=True, blank=True, db_index=True)
     job_type = models.CharField(max_length=100, db_index=True)
     payload = models.JSONField(default=dict)
 
@@ -191,3 +192,20 @@ class Job(models.Model):
         self.locked_by = ""
         self.locked_until = None
         self._save_state()
+
+
+class Client(models.Model):
+    """An API consumer. The raw API key is never stored, only its SHA-256 hash."""
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    name = models.CharField(max_length=120, unique=True)
+    api_key_hash = models.CharField(max_length=64, unique=True)
+    rate_limit_per_minute = models.PositiveIntegerField(default=60)
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    @property
+    def is_authenticated(self):
+        return True
+
+    def __str__(self):
+        return self.name
