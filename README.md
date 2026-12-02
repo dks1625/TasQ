@@ -10,7 +10,8 @@ with retries, backoff, a dead state, and idempotent submission.
 
 - [x] **Part 1 - Django API**: job model + state machine, idempotent submission, retry/backoff logic, OpenAPI docs, admin, tests
 - [x] **Part 2 - Redis Streams publisher + consumer-group workers**: acks, leases (visibility timeout), crash recovery, graceful shutdown, basic relay loop
-- [ ] Part 3 - Production scheduler (leader election, cron-style schedules, dead-job requeue API)
+- [x] **Part 3 - Safe multi-relay + operations**: advisory-lock mutual exclusion between relays, republish of messages Redis lost, stream cleanup, dead-job retry API
+- [ ] Part 3b (optional) - Recurring / cron-style schedules
 - [ ] Part 4 - Priorities and per-client rate limiting
 - [ ] Part 5 - Prometheus metrics + Grafana dashboard
 - [ ] Part 6 - Docker Compose for the full stack, GitHub Actions CI, load + chaos tests, benchmarks
@@ -93,6 +94,7 @@ Submit jobs from Swagger (`/api/docs/`) or curl, then watch terminal 2 and `GET 
 | GET | `/api/v1/jobs/` | List jobs; filter with `?status=` and `?job_type=`; paginated |
 | GET | `/api/v1/jobs/{id}/` | Job details |
 | GET | `/api/v1/jobs/stats/` | Counts per status |
+| POST | `/api/v1/jobs/{id}/retry/` | Send a `dead` job back to the queue with fresh attempts (`409` if it is not dead) |
 
 ```bat
 curl -X POST http://localhost:8000/api/v1/jobs/ -H "Content-Type: application/json" -H "Idempotency-Key: demo-1" -d "{\"job_type\":\"demo\",\"payload\":{\"n\":1},\"priority\":10}"
@@ -113,12 +115,14 @@ curl -X POST http://localhost:8000/api/v1/jobs/ -H "Content-Type: application/js
 | Postgres is the source of truth, Redis only carries ids | Broker state can be lost or duplicated without corrupting job state |
 | Result saved only if the worker still owns the lease | A slow "zombie" worker cannot overwrite the outcome of the worker that took over |
 | ACK after the DB commit | A crash in between causes a harmless redelivery, never a lost result |
+| Advisory lock around each relay sweep | Several relays can run for availability, but never sweep concurrently, so jobs are not double-published |
+| Republish jobs still `queued` long after publishing | If Redis loses messages, Postgres (the source of truth) heals the queue; duplicates are harmless |
+| XACK + XDEL after processing | The stream does not grow forever, and only acknowledged messages are ever deleted |
 | Django 5.2 LTS | Long-term support, stable upgrade path |
 
 ## Known limitations (on the roadmap)
 
 - No lease heartbeat yet: `JOB_VISIBILITY_TIMEOUT_SECONDS` must exceed your longest job.
-- One relay process is assumed (a second one is safe but wasteful; leader election comes in Part 3).
 - Priorities are stored and used for relay ordering, but there is a single stream (Part 4 adds priority lanes).
 
 ## Layout
@@ -130,6 +134,7 @@ jobs/backoff.py    Exponential backoff with jitter (pure function)
 jobs/services.py   create_job (idempotent), publish_if_due, stats
 jobs/queue.py      Publisher interface
 jobs/redis_queue.py  Redis Streams publisher
+jobs/locking.py    Advisory lock so only one relay sweeps at a time
 jobs/worker.py     Worker: claim, run, record, ack, crash recovery
 jobs/handlers.py   Job handler registry + demo handlers
 jobs/management/   run_worker, run_relay commands

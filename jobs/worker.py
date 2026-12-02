@@ -43,7 +43,7 @@ class Worker:
         handlers: dict,
         stream: str = None,
         group: str = None,
-        batch_size: int = 10,
+        batch_size: int = 1,
         block_ms: int = 2000,
         claim_idle_ms: int = None,
         reclaim_interval: float = 5.0,
@@ -136,7 +136,12 @@ class Worker:
             logger.exception("worker %s: error handling message %s", self.consumer, message_id)
             return
         if outcome is Outcome.ACK:
-            self.redis.xack(self.stream, self.group, message_id)
+            # ACK clears the pending entry; XDEL removes the message itself so the stream
+            # does not grow forever. Only acknowledged messages are ever deleted.
+            pipe = self.redis.pipeline()
+            pipe.xack(self.stream, self.group, message_id)
+            pipe.xdel(self.stream, message_id)
+            pipe.execute()
 
     # --- the interesting part: one delivery -------------------------------------
     def process_delivery(self, job_id) -> Outcome:

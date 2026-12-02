@@ -102,3 +102,28 @@ class JobStateMachineTests(TestCase):
         with self.assertRaises(IntegrityError):
             with transaction.atomic():
                 Job.objects.create(job_type="demo", attempts=5, max_attempts=3)
+
+    def test_retry_dead_gives_a_dead_job_a_fresh_start(self):
+        job = self.make_job(max_attempts=1)
+        job.start("worker-1")
+        job.fail("boom")
+        self.assertEqual(job.status, Job.Status.DEAD)
+
+        job.retry_dead()
+
+        job.refresh_from_db()
+        self.assertEqual(job.status, Job.Status.QUEUED)
+        self.assertEqual(job.attempts, 0)
+        self.assertIsNone(job.enqueued_at)
+        self.assertIsNone(job.finished_at)
+
+    def test_only_dead_jobs_can_be_retried_by_hand(self):
+        queued = self.make_job()
+        with self.assertRaises(InvalidTransition):
+            queued.retry_dead()
+
+        done = self.make_job()
+        done.start("worker-1")
+        done.succeed({})
+        with self.assertRaises(InvalidTransition):
+            done.retry_dead()

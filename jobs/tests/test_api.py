@@ -123,3 +123,35 @@ class JobReadApiTests(APITestCase):
         resp = self.client.get(reverse("healthz"))
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.json(), {"status": "ok"})
+
+
+@override_settings(JOB_PUBLISHER="jobs.tests.helpers.RecordingPublisher")
+class JobRetryApiTests(APITestCase):
+    def setUp(self):
+        RecordingPublisher.published.clear()
+
+    def dead_job(self):
+        job = Job.objects.create(job_type="t", max_attempts=1)
+        job.start("w1")
+        job.fail("boom")
+        return job
+
+    def test_retry_requeues_a_dead_job_and_publishes_it(self):
+        job = self.dead_job()
+        with self.captureOnCommitCallbacks(execute=True):
+            resp = self.client.post(reverse("job-retry", args=[job.pk]))
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.data["status"], "queued")
+        self.assertEqual(resp.data["attempts"], 0)
+        self.assertEqual(RecordingPublisher.published, [(str(job.pk), 5)])
+
+    def test_only_dead_jobs_can_be_retried(self):
+        job = Job.objects.create(job_type="t")
+        resp = self.client.post(reverse("job-retry", args=[job.pk]))
+        self.assertEqual(resp.status_code, 409)
+
+    def test_unknown_job_is_404(self):
+        import uuid
+
+        resp = self.client.post(reverse("job-retry", args=[uuid.uuid4()]))
+        self.assertEqual(resp.status_code, 404)

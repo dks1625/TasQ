@@ -21,7 +21,7 @@ class Job(models.Model):
 
         queued -> running -> succeeded
                      |  \\-> failed -> queued   (retry after backoff)
-                     \\----> dead               (retries exhausted)
+                     \\----> dead -> queued    (retries exhausted; manual retry)
 
     Methods that change state must be called on a row locked with
     ``select_for_update()`` inside a transaction (see jobs.services).
@@ -44,7 +44,7 @@ class Job(models.Model):
         Status.RUNNING: {Status.SUCCEEDED, Status.FAILED, Status.DEAD},
         Status.FAILED: {Status.QUEUED},
         Status.SUCCEEDED: set(),
-        Status.DEAD: set(),
+        Status.DEAD: {Status.QUEUED},  # manual retry only (see retry_dead)
     }
 
     _STATE_FIELDS = [
@@ -178,4 +178,16 @@ class Job(models.Model):
         """Retry is due: failed -> queued, and mark it as needing publication again."""
         self._move_to(self.Status.QUEUED)
         self.enqueued_at = None
+        self._save_state()
+
+    def retry_dead(self, *, now=None) -> None:
+        """Operator action: give a dead job a completely fresh set of attempts."""
+        now = now or timezone.now()
+        self._move_to(self.Status.QUEUED)
+        self.attempts = 0  # the DB forbids attempts > max_attempts, so start over
+        self.run_at = now
+        self.enqueued_at = None
+        self.finished_at = None
+        self.locked_by = ""
+        self.locked_until = None
         self._save_state()

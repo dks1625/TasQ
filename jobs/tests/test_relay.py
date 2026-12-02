@@ -65,3 +65,16 @@ class RelayTests(TestCase):
         Job.objects.create(job_type="t")
         self.assertEqual(relay_due_jobs(), (0, 1))
         self.assertEqual(relay_due_jobs(), (0, 0))
+
+    def test_stale_published_jobs_are_republished_only_when_asked(self):
+        stale = Job.objects.create(
+            job_type="t", enqueued_at=timezone.now() - timedelta(minutes=10)
+        )
+        fresh = Job.objects.create(job_type="t", enqueued_at=timezone.now())
+
+        self.assertEqual(relay_due_jobs(), (0, 0))  # feature is off by default
+        self.assertEqual(relay_due_jobs(republish_after=300), (0, 1))
+
+        self.assertEqual(RecordingPublisher.published, [(str(stale.pk), 5)])
+        fresh.refresh_from_db()
+        self.assertIsNotNone(fresh.enqueued_at)

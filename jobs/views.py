@@ -74,6 +74,19 @@ class JobViewSet(
             return Response(data, status=status.HTTP_201_CREATED)
         return Response(data, status=status.HTTP_200_OK, headers={"Idempotent-Replayed": "true"})
 
+    @extend_schema(request=None, responses={200: JobSerializer})
+    @action(detail=True, methods=["post"])
+    def retry(self, request, pk=None):
+        """Send a dead job back to the queue with a fresh set of attempts."""
+        job = self.get_object()
+        try:
+            job = services.retry_job(job.pk)
+        except services.JobNotRetryable:
+            return Response(
+                {"detail": "Only dead jobs can be retried."}, status=status.HTTP_409_CONFLICT
+            )
+        return Response(JobSerializer(job).data)
+
     @extend_schema(responses={200: OpenApiTypes.OBJECT})
     @action(detail=False, methods=["get"])
     def stats(self, request):

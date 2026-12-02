@@ -114,6 +114,9 @@ JOB_VISIBILITY_TIMEOUT_SECONDS = 60
 REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
 JOB_STREAM = os.environ.get("JOB_STREAM", "taskqueue:jobs")
 JOB_CONSUMER_GROUP = os.environ.get("JOB_CONSUMER_GROUP", "workers")
+# A job that is still `queued` this long after being published is published again
+# (covers Redis losing messages). Duplicates are harmless, see jobs/worker.py.
+JOB_REPUBLISH_AFTER_SECONDS = int(os.environ.get("JOB_REPUBLISH_AFTER_SECONDS", "300"))
 
 LOGGING = {
     "version": 1,

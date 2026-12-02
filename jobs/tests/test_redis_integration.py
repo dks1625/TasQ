@@ -32,6 +32,7 @@ class RedisPipelineTests(TestCase):
         job.refresh_from_db()
         self.assertEqual(job.status, Job.Status.SUCCEEDED)
         self.assertEqual(self.pending_count(), 0)
+        self.assertEqual(self.redis.xlen(settings.JOB_STREAM), 0)  # acked messages are deleted
 
     def test_message_of_a_crashed_worker_is_reclaimed(self):
         job = Job.objects.create(job_type="t", max_attempts=3)
@@ -53,3 +54,4 @@ class RedisPipelineTests(TestCase):
         self.assertEqual(job.status, Job.Status.FAILED)  # attempt failed; relay will retry it
         self.assertIn("Lease expired", job.error)
         self.assertEqual(self.pending_count(), 0)
+        self.assertEqual(self.redis.xlen(settings.JOB_STREAM), 0)  # acked messages are deleted

@@ -3,6 +3,7 @@ import hashlib
 import json
 import logging
 from dataclasses import dataclass
+from datetime import timedelta
 from functools import partial
 
 from django.conf import settings
@@ -10,7 +11,7 @@ from django.db import IntegrityError, transaction
 from django.db.models import Count
 from django.utils import timezone
 
-from .models import Job
+from .models import InvalidTransition, Job
 from .queue import get_publisher
 
 logger = logging.getLogger(__name__)
@@ -131,7 +132,7 @@ def status_counts() -> dict:
     return counts
 
 
-def relay_due_jobs(*, limit: int = 100) -> tuple:
+def relay_due_jobs(*, limit: int = 100, republish_after=None) -> tuple:
     """One relay sweep. Returns (promoted, published).
 
     1. failed jobs whose backoff has elapsed go back to `queued` (retry);
@@ -142,6 +143,9 @@ def relay_due_jobs(*, limit: int = 100) -> tuple:
     A job may occasionally be published twice (at-least-once); workers tolerate that.
     """
     now = timezone.now()
+
+    if republish_after is not None:
+        _reset_stale_published(now, republish_after, limit)
 
     with transaction.atomic():
         failed_due = list(
@@ -161,3 +165,40 @@ def relay_due_jobs(*, limit: int = 100) -> tuple:
     )
     published = sum(1 for pk in to_publish if publish_if_due(pk))
     return len(failed_due), published
+
+
+def _reset_stale_published(now, older_than_seconds, limit) -> int:
+    """Forget that long-waiting queued jobs were published, so they get published again.
+
+    Covers the case where Redis lost the message (restart, flush, eviction). Publishing
+    twice is safe: only one delivery can move a job from `queued` to `running`.
+    """
+    cutoff = now - timedelta(seconds=older_than_seconds)
+    stale_ids = list(
+        Job.objects.filter(status=Job.Status.QUEUED, enqueued_at__lt=cutoff, run_at__lte=now)
+        .values_list("pk", flat=True)[:limit]
+    )
+    if not stale_ids:
+        return 0
+    reset = Job.objects.filter(
+        pk__in=stale_ids, status=Job.Status.QUEUED, enqueued_at__lt=cutoff
+    ).update(enqueued_at=None)
+    if reset:
+        logger.warning("republishing %s job(s) still queued after %ss", reset, older_than_seconds)
+    return reset
+
+
+class JobNotRetryable(Exception):
+    """Only dead jobs can be retried by hand."""
+
+
+def retry_job(job_id) -> Job:
+    """Give a dead job a fresh set of attempts and send it back to the queue."""
+    with transaction.atomic():
+        job = Job.objects.select_for_update().get(pk=job_id)
+        try:
+            job.retry_dead()
+        except InvalidTransition as exc:
+            raise JobNotRetryable(str(exc)) from exc
+        transaction.on_commit(partial(publish_if_due, job.pk))
+    return job
