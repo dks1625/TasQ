@@ -16,7 +16,7 @@ class JobCreateApiTests(APITestCase):
     def setUp(self):
         RecordingPublisher.published.clear()
         raw_key = "api-test-key"
-        Client.objects.create(name="api-test", api_key_hash=hashlib.sha256(raw_key.encode()).hexdigest())
+        self.api_client = Client.objects.create(name="api-test", api_key_hash=hashlib.sha256(raw_key.encode()).hexdigest())
         self.client.credentials(HTTP_X_API_KEY=raw_key)
         self.list_url = reverse("job-list")
 
@@ -87,11 +87,11 @@ class JobCreateApiTests(APITestCase):
 class JobReadApiTests(APITestCase):
     def setUp(self):
         raw_key = "read-test-key"
-        Client.objects.create(name="read-test", api_key_hash=hashlib.sha256(raw_key.encode()).hexdigest())
+        self.api_client = Client.objects.create(name="read-test", api_key_hash=hashlib.sha256(raw_key.encode()).hexdigest())
         self.client.credentials(HTTP_X_API_KEY=raw_key)
 
     def test_retrieve_and_404(self):
-        job = Job.objects.create(job_type="demo")
+        job = Job.objects.create(job_type="demo", client_id=str(self.api_client.pk))
         ok = self.client.get(reverse("job-detail", args=[job.pk]))
         self.assertEqual(ok.status_code, 200)
         self.assertEqual(ok.data["job_type"], "demo")
@@ -99,8 +99,8 @@ class JobReadApiTests(APITestCase):
         self.assertEqual(missing.status_code, 404)
 
     def test_list_is_paginated_and_filterable(self):
-        Job.objects.create(job_type="a")
-        Job.objects.create(job_type="b")
+        Job.objects.create(job_type="a", client_id=str(self.api_client.pk))
+        Job.objects.create(job_type="b", client_id=str(self.api_client.pk))
         done = Job.objects.create(job_type="a")
         done.start("w1")
         done.succeed({})
@@ -140,11 +140,11 @@ class JobRetryApiTests(APITestCase):
     def setUp(self):
         RecordingPublisher.published.clear()
         raw_key = "retry-test-key"
-        Client.objects.create(name="retry-test", api_key_hash=hashlib.sha256(raw_key.encode()).hexdigest())
+        self.api_client = Client.objects.create(name="retry-test", api_key_hash=hashlib.sha256(raw_key.encode()).hexdigest())
         self.client.credentials(HTTP_X_API_KEY=raw_key)
 
     def dead_job(self):
-        job = Job.objects.create(job_type="t", max_attempts=1)
+        job = Job.objects.create(job_type="t", max_attempts=1, client_id=str(self.api_client.pk))
         job.start("w1")
         job.fail("boom")
         return job
@@ -159,7 +159,7 @@ class JobRetryApiTests(APITestCase):
         self.assertEqual(RecordingPublisher.published, [(str(job.pk), 5)])
 
     def test_only_dead_jobs_can_be_retried(self):
-        job = Job.objects.create(job_type="t")
+        job = Job.objects.create(job_type="t", client_id=str(self.api_client.pk))
         resp = self.client.post(reverse("job-retry", args=[job.pk]))
         self.assertEqual(resp.status_code, 409)
 
