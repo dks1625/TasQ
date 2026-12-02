@@ -31,5 +31,5 @@ class Command(BaseCommand):
             block_ms=options["block_ms"],
         )
         worker.install_signal_handlers()
-        self.stdout.write(self.style.SUCCESS(f"Worker {name} started. Handlers: {sorted(HANDLERS)}"))
+        self.stdout.write(self.style.SUCCESS(f"Worker {name} started. Streams: {settings.JOB_PRIORITY_STREAMS}. Handlers: {sorted(HANDLERS)}"))
         worker.run(max_jobs=options["max_jobs"])
