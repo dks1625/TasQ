@@ -114,7 +114,7 @@ class Worker:
             count=self.batch_size, block=self.block_ms,
         )
         handled = 0
-        for _stream, messages in response or []:
+        for stream_name, messages in response or []:
             for message_id, fields in messages:
                 self._handle_message(stream_name, message_id, fields)
                 handled += 1
