@@ -1,5 +1,4 @@
 # Generated for TasQ Part 4: API clients and job ownership.
-import django.db.models.deletion
 import uuid
 from django.db import migrations, models
 
@@ -8,6 +7,7 @@ class Migration(migrations.Migration):
     dependencies = [("jobs", "0001_initial")]
 
     operations = [
+        migrations.RemoveConstraint(model_name="job", name="uniq_job_idempotency_key"),
         migrations.CreateModel(
             name="Client",
             fields=[
@@ -18,6 +18,10 @@ class Migration(migrations.Migration):
                 ("is_active", models.BooleanField(default=True)),
                 ("created_at", models.DateTimeField(auto_now_add=True)),
             ],
+        ),
+        migrations.AddConstraint(
+            model_name="job",
+            constraint=models.UniqueConstraint(condition=models.Q(("idempotency_key__isnull", False)), fields=("client_id", "idempotency_key"), name="uniq_client_job_idempotency_key"),
         ),
         migrations.AddField(
             model_name="job",
