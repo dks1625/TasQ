@@ -127,9 +127,12 @@ def publish_if_due(job_id) -> bool:
     return True
 
 
-def status_counts() -> dict:
+def status_counts(*, client_id=None) -> dict:
     counts = {s.value: 0 for s in Job.Status}
-    for row in Job.objects.values("status").annotate(n=Count("id")):
+    qs = Job.objects.all()
+    if client_id is not None:
+        qs = qs.filter(client_id=client_id)
+    for row in qs.values("status").annotate(n=Count("id")):
         counts[row["status"]] = row["n"]
     return counts
 
