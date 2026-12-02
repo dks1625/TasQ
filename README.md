@@ -29,7 +29,7 @@ stateDiagram-v2
 ```
 
 Illegal moves raise `InvalidTransition`. The database also enforces
-`attempts <= max_attempts` and one job per `Idempotency-Key`.
+`attempts <= max_attempts` and one job per client-scoped `Idempotency-Key`.
 
 ## Part 4: clients, priorities and rate limits
 
