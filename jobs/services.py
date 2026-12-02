@@ -41,8 +41,8 @@ def compute_request_hash(*, job_type, payload, priority, max_attempts) -> str:
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
-def _replayed_job(idempotency_key: str, request_hash: str):
-    existing = Job.objects.filter(idempotency_key=idempotency_key).first()
+def _replayed_job(idempotency_key: str, request_hash: str, client_id=None):
+    existing = Job.objects.filter(idempotency_key=idempotency_key, client_id=client_id).first
     if existing is None:
         return None
     if existing.request_hash != request_hash:
@@ -73,7 +73,7 @@ def create_job(
     )
 
     if idempotency_key:
-        existing = _replayed_job(idempotency_key, request_hash)
+        existing = _replayed_job(idempotency_key, request_hash, client_id)
         if existing is not None:
             return CreateResult(existing, created=False)
 
