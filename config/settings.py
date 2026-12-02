@@ -91,8 +91,7 @@ REST_FRAMEWORK = {
     "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
     "PAGE_SIZE": 50,
     "DEFAULT_THROTTLE_RATES": {"client": "60/minute"},
-    # API is open for now; API-key auth + per-client rate limits come with the
-    # "fairness" phase of the roadmap.
+    # Every API request must authenticate as a registered TasQ client.
     "DEFAULT_PERMISSION_CLASSES": ["jobs.auth.HasValidAPIKey"],
     "DEFAULT_AUTHENTICATION_CLASSES": ["jobs.auth.APIKeyAuthentication"],
     "DEFAULT_THROTTLE_CLASSES": ["jobs.throttling.ClientRateThrottle"],
