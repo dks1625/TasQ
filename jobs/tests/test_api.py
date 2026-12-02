@@ -101,7 +101,7 @@ class JobReadApiTests(APITestCase):
     def test_list_is_paginated_and_filterable(self):
         Job.objects.create(job_type="a", client_id=str(self.api_client.pk))
         Job.objects.create(job_type="b", client_id=str(self.api_client.pk))
-        done = Job.objects.create(job_type="a")
+        done = Job.objects.create(job_type="a", client_id=str(self.api_client.pk))
         done.start("w1")
         done.succeed({})
 
