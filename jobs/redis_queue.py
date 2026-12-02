@@ -27,4 +27,5 @@ class RedisStreamPublisher:
 
     def publish(self, job_id: str, *, priority: int) -> None:
         # Only the id travels through the broker; Postgres stays the source of truth.
-        stream = (settings.JOB_STREAM_HIGH if priority >= 10 else settings.JOB_STREAM_LOW if priority <= 0 else settings.JOB_STREAM)\n        self.client.xadd(stream, {"job_id": job_id, "priority": priority})
+        stream = (settings.JOB_STREAM_HIGH if priority >= 10 else settings.JOB_STREAM_LOW if priority <= 0 else settings.JOB_STREAM)
+        self.client.xadd(stream, {"job_id": job_id, "priority": priority})
