@@ -42,7 +42,7 @@ def compute_request_hash(*, job_type, payload, priority, max_attempts) -> str:
 
 
 def _replayed_job(idempotency_key: str, request_hash: str, client_id=None):
-    existing = Job.objects.filter(idempotency_key=idempotency_key, client_id=client_id).first
+    existing = Job.objects.filter(idempotency_key=idempotency_key, client_id=client_id).first()
     if existing is None:
         return None
     if existing.request_hash != request_hash:
@@ -94,7 +94,7 @@ def create_job(
     except IntegrityError:
         if not idempotency_key:
             raise
-        existing = _replayed_job(idempotency_key, request_hash)  # lost a race
+        existing = _replayed_job(idempotency_key, request_hash, client_id)  # lost a race
         if existing is None:
             raise
         return CreateResult(existing, created=False)
