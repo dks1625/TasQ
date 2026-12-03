@@ -8,8 +8,10 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 
 from . import services
-from .models import Job
+from .auth import ClientRequiredWhenConfigured
+from .models import Client, Job
 from .serializers import JobCreateSerializer, JobSerializer
+from .throttling import ClientRateThrottle
 
 IDEMPOTENCY_HEADER = OpenApiParameter(
     name="Idempotency-Key",
@@ -29,11 +31,26 @@ class JobViewSet(
     mixins.RetrieveModelMixin,
     viewsets.GenericViewSet,
 ):
+    permission_classes = [ClientRequiredWhenConfigured]
+
+    def get_throttles(self):
+        # Only endpoints that create work are rate limited; reads are cheap.
+        if self.action in ("create", "retry"):
+            return [ClientRateThrottle()]
+        return []
+
+    def current_client(self):
+        auth = getattr(self.request, "auth", None)
+        return auth if isinstance(auth, Client) else None
+
     def get_serializer_class(self):
         return JobCreateSerializer if self.action == "create" else JobSerializer
 
     def get_queryset(self):
-        qs = Job.objects.all()
+        if getattr(self, "swagger_fake_view", False):  # schema generation
+            return Job.objects.none()
+        # Each client only ever sees its own jobs (anonymous requests see unowned jobs).
+        qs = Job.objects.filter(client=self.current_client())
         params = self.request.query_params
         status_filter = params.get("status")
         if status_filter:
@@ -62,7 +79,9 @@ class JobViewSet(
                 raise ValidationError({"Idempotency-Key": "Must be 1-255 characters."})
 
         try:
-            result = services.create_job(**serializer.validated_data, idempotency_key=key)
+            result = services.create_job(
+                **serializer.validated_data, idempotency_key=key, client=self.current_client()
+            )
         except services.IdempotencyConflict:
             return Response(
                 {"detail": "Idempotency-Key was already used with a different request body."},
@@ -90,7 +109,7 @@ class JobViewSet(
     @extend_schema(responses={200: OpenApiTypes.OBJECT})
     @action(detail=False, methods=["get"])
     def stats(self, request):
-        counts = services.status_counts()
+        counts = services.status_counts(client=self.current_client())
         return Response({"total": sum(counts.values()), "by_status": counts})
 
 

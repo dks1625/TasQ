@@ -9,7 +9,7 @@ from jobs.models import Job
 from jobs.tests.helpers import RecordingPublisher
 
 
-@override_settings(JOB_PUBLISHER="jobs.tests.helpers.RecordingPublisher")
+@override_settings(JOB_PUBLISHER="jobs.tests.helpers.RecordingPublisher", RATE_LIMIT_BACKEND="off")
 class JobCreateApiTests(APITestCase):
     def setUp(self):
         RecordingPublisher.published.clear()
@@ -125,7 +125,7 @@ class JobReadApiTests(APITestCase):
         self.assertEqual(resp.json(), {"status": "ok"})
 
 
-@override_settings(JOB_PUBLISHER="jobs.tests.helpers.RecordingPublisher")
+@override_settings(JOB_PUBLISHER="jobs.tests.helpers.RecordingPublisher", RATE_LIMIT_BACKEND="off")
 class JobRetryApiTests(APITestCase):
     def setUp(self):
         RecordingPublisher.published.clear()

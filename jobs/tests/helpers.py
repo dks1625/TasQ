@@ -12,3 +12,10 @@ class FailingPublisher:
 
     def publish(self, job_id, *, priority):
         raise ConnectionError("broker down")
+
+
+class BrokenLimiter:
+    """Test double: a rate limiter whose backend is unreachable."""
+
+    def check(self, key, **kwargs):
+        raise ConnectionError("limiter backend down")

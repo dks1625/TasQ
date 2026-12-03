@@ -1,8 +1,11 @@
+import hashlib
 import random
+import secrets
 import uuid
 from datetime import timedelta
 
 from django.conf import settings
+from django.core.validators import MinValueValidator
 from django.db import models
 from django.db.models import F, Q
 from django.utils import timezone
@@ -12,6 +15,43 @@ from .backoff import compute_backoff_seconds
 
 class InvalidTransition(Exception):
     """Raised when a job is asked to make a state change the state machine forbids."""
+
+
+class Client(models.Model):
+    """An API consumer: owns its jobs, authenticates with a key, has its own rate limit."""
+
+    name = models.CharField(max_length=100, unique=True)
+    key_prefix = models.CharField(max_length=12, editable=False)
+    key_hash = models.CharField(max_length=64, unique=True, editable=False)
+    rate_per_minute = models.PositiveIntegerField(
+        default=60, validators=[MinValueValidator(1)], help_text="Sustained requests per minute."
+    )
+    burst = models.PositiveIntegerField(
+        default=20, validators=[MinValueValidator(1)], help_text="Short bursts allowed above the sustained rate."
+    )
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    # DRF treats this object as the "user" of a request.
+    is_authenticated = True
+    is_anonymous = False
+
+    def __str__(self):
+        return self.name
+
+    @staticmethod
+    def hash_key(raw_key: str) -> str:
+        # Keys are long random strings, so a fast unsalted hash is appropriate here.
+        return hashlib.sha256(raw_key.encode()).hexdigest()
+
+    @classmethod
+    def create_with_key(cls, name: str, **fields):
+        """Create a client and return (client, raw_key). The raw key is never stored."""
+        raw_key = "tq_" + secrets.token_urlsafe(32)
+        client = cls.objects.create(
+            name=name, key_prefix=raw_key[:10], key_hash=cls.hash_key(raw_key), **fields
+        )
+        return client, raw_key
 
 
 class Job(models.Model):
@@ -53,6 +93,10 @@ class Job(models.Model):
     ]
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    # Owner. NULL means the job was submitted without an API key.
+    client = models.ForeignKey(
+        Client, null=True, blank=True, on_delete=models.PROTECT, related_name="jobs"
+    )
     job_type = models.CharField(max_length=100, db_index=True)
     payload = models.JSONField(default=dict)
 
@@ -95,10 +139,17 @@ class Job(models.Model):
             ),
         ]
         constraints = [
+            # Idempotency keys are scoped per client. (Two constraints, because SQL treats
+            # NULL client ids as all different, which would let anonymous duplicates through.)
+            models.UniqueConstraint(
+                fields=["client", "idempotency_key"],
+                condition=Q(client__isnull=False, idempotency_key__isnull=False),
+                name="uniq_job_idem_per_client",
+            ),
             models.UniqueConstraint(
                 fields=["idempotency_key"],
-                condition=Q(idempotency_key__isnull=False),
-                name="uniq_job_idempotency_key",
+                condition=Q(client__isnull=True, idempotency_key__isnull=False),
+                name="uniq_job_idem_anonymous",
             ),
             models.CheckConstraint(
                 condition=Q(attempts__lte=F("max_attempts")),

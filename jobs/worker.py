@@ -25,6 +25,7 @@ from django.utils import timezone
 from redis.exceptions import ResponseError
 
 from .models import Job
+from .redis_queue import all_streams
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +42,7 @@ class Worker:
         *,
         consumer: str,
         handlers: dict,
-        stream: str = None,
+        streams: list = None,
         group: str = None,
         batch_size: int = 1,
         block_ms: int = 2000,
@@ -51,7 +52,7 @@ class Worker:
         self.redis = redis_client
         self.consumer = consumer
         self.handlers = handlers
-        self.stream = stream or settings.JOB_STREAM
+        self.streams = streams or all_streams()
         self.group = group or settings.JOB_CONSUMER_GROUP
         self.batch_size = batch_size
         self.block_ms = block_ms
@@ -78,18 +79,19 @@ class Worker:
         self._stop = True
 
     def ensure_group(self) -> None:
-        try:
-            self.redis.xgroup_create(self.stream, self.group, id="0", mkstream=True)
-        except ResponseError as exc:
-            if "BUSYGROUP" not in str(exc):  # group already exists: fine
-                raise
+        for stream in self.streams:
+            try:
+                self.redis.xgroup_create(stream, self.group, id="0", mkstream=True)
+            except ResponseError as exc:
+                if "BUSYGROUP" not in str(exc):  # group already exists: fine
+                    raise
 
     def run(self, max_jobs=None) -> int:
         """Main loop. Returns the number of messages handled."""
         self.ensure_group()
         handled = 0
         last_reclaim = None
-        logger.info("worker %s listening on %s/%s", self.consumer, self.stream, self.group)
+        logger.info("worker %s listening on %s (group %s)", self.consumer, self.streams, self.group)
         while not self._stop and (max_jobs is None or handled < max_jobs):
             if last_reclaim is None or time.monotonic() - last_reclaim >= self.reclaim_interval:
                 handled += self._reclaim_stale()
@@ -102,14 +104,25 @@ class Worker:
 
     # --- reading --------------------------------------------------------------
     def _read_new(self) -> int:
+        # 1) Strict priority: peek at each lane in order, without waiting.
+        for stream in self.streams:
+            response = self.redis.xreadgroup(
+                self.group, self.consumer, {stream: ">"}, count=self.batch_size
+            )
+            if response:
+                return self._handle_response(response)
+        # 2) Every lane is empty: wait for work to arrive on any of them.
         response = self.redis.xreadgroup(
-            self.group, self.consumer, {self.stream: ">"},
+            self.group, self.consumer, {stream: ">" for stream in self.streams},
             count=self.batch_size, block=self.block_ms,
         )
+        return self._handle_response(response) if response else 0
+
+    def _handle_response(self, response) -> int:
         handled = 0
-        for _stream, messages in response or []:
+        for stream, messages in response:
             for message_id, fields in messages:
-                self._handle_message(message_id, fields)
+                self._handle_message(stream, message_id, fields)
                 handled += 1
                 if self._stop:
                     return handled  # the rest stay pending and get reclaimed by others
@@ -117,17 +130,18 @@ class Worker:
 
     def _reclaim_stale(self) -> int:
         """Take over messages whose owner has been silent longer than the visibility timeout."""
-        result = self.redis.xautoclaim(
-            self.stream, self.group, self.consumer,
-            min_idle_time=self.claim_idle_ms, start_id="0-0", count=self.batch_size,
-        )
         handled = 0
-        for message_id, fields in result[1]:
-            self._handle_message(message_id, fields)
-            handled += 1
+        for stream in self.streams:
+            result = self.redis.xautoclaim(
+                stream, self.group, self.consumer,
+                min_idle_time=self.claim_idle_ms, start_id="0-0", count=self.batch_size,
+            )
+            for message_id, fields in result[1]:
+                self._handle_message(stream, message_id, fields)
+                handled += 1
         return handled
 
-    def _handle_message(self, message_id, fields) -> None:
+    def _handle_message(self, stream, message_id, fields) -> None:
         job_id = (fields or {}).get("job_id")
         try:
             outcome = self.process_delivery(job_id)
@@ -139,8 +153,8 @@ class Worker:
             # ACK clears the pending entry; XDEL removes the message itself so the stream
             # does not grow forever. Only acknowledged messages are ever deleted.
             pipe = self.redis.pipeline()
-            pipe.xack(self.stream, self.group, message_id)
-            pipe.xdel(self.stream, message_id)
+            pipe.xack(stream, self.group, message_id)
+            pipe.xdel(stream, message_id)
             pipe.execute()
 
     # --- the interesting part: one delivery -------------------------------------

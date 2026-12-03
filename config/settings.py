@@ -88,6 +88,7 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 # --- Django REST framework ----------------------------------------------------
 REST_FRAMEWORK = {
     "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
+    "DEFAULT_AUTHENTICATION_CLASSES": ["jobs.auth.ApiKeyAuthentication"],
     "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
     "PAGE_SIZE": 50,
     # API is open for now; API-key auth + per-client rate limits come with the
@@ -117,6 +118,15 @@ JOB_CONSUMER_GROUP = os.environ.get("JOB_CONSUMER_GROUP", "workers")
 # A job that is still `queued` this long after being published is published again
 # (covers Redis losing messages). Duplicates are harmless, see jobs/worker.py.
 JOB_REPUBLISH_AFTER_SECONDS = int(os.environ.get("JOB_REPUBLISH_AFTER_SECONDS", "300"))
+
+# --- API keys and rate limiting -----------------------------------------------
+# When true, every /api/v1/jobs/ request needs a valid X-API-Key header.
+JOB_API_KEY_REQUIRED = os.environ.get("JOB_API_KEY_REQUIRED", "0") == "1"
+# "memory" (per process, no setup), "redis" (shared across processes), or "off".
+RATE_LIMIT_BACKEND = os.environ.get("RATE_LIMIT_BACKEND", "memory")
+# Limits for requests without an API key (keyed by IP address).
+RATE_LIMIT_ANON_PER_MINUTE = int(os.environ.get("RATE_LIMIT_ANON_PER_MINUTE", "60"))
+RATE_LIMIT_ANON_BURST = int(os.environ.get("RATE_LIMIT_ANON_BURST", "20"))
 
 LOGGING = {
     "version": 1,

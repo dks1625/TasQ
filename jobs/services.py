@@ -41,8 +41,8 @@ def compute_request_hash(*, job_type, payload, priority, max_attempts) -> str:
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
-def _replayed_job(idempotency_key: str, request_hash: str):
-    existing = Job.objects.filter(idempotency_key=idempotency_key).first()
+def _replayed_job(client, idempotency_key: str, request_hash: str):
+    existing = Job.objects.filter(client=client, idempotency_key=idempotency_key).first()
     if existing is None:
         return None
     if existing.request_hash != request_hash:
@@ -58,6 +58,7 @@ def create_job(
     max_attempts=None,
     run_at=None,
     idempotency_key=None,
+    client=None,
 ) -> CreateResult:
     """Create a job exactly once per idempotency key.
 
@@ -72,7 +73,7 @@ def create_job(
     )
 
     if idempotency_key:
-        existing = _replayed_job(idempotency_key, request_hash)
+        existing = _replayed_job(client, idempotency_key, request_hash)
         if existing is not None:
             return CreateResult(existing, created=False)
 
@@ -84,6 +85,7 @@ def create_job(
                 priority=priority,
                 max_attempts=max_attempts,
                 run_at=run_at,
+                client=client,
                 idempotency_key=idempotency_key or None,
                 request_hash=request_hash,
             )
@@ -92,7 +94,7 @@ def create_job(
     except IntegrityError:
         if not idempotency_key:
             raise
-        existing = _replayed_job(idempotency_key, request_hash)  # lost a race
+        existing = _replayed_job(client, idempotency_key, request_hash)  # lost a race
         if existing is None:
             raise
         return CreateResult(existing, created=False)
@@ -125,9 +127,9 @@ def publish_if_due(job_id) -> bool:
     return True
 
 
-def status_counts() -> dict:
+def status_counts(client=None) -> dict:
     counts = {s.value: 0 for s in Job.Status}
-    for row in Job.objects.values("status").annotate(n=Count("id")):
+    for row in Job.objects.filter(client=client).values("status").annotate(n=Count("id")):
         counts[row["status"]] = row["n"]
     return counts
 

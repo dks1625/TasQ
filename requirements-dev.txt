@@ -1,2 +1,2 @@
 -r requirements.txt
-fakeredis>=2.26
+fakeredis[lua]>=2.26
