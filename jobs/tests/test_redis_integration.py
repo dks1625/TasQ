@@ -4,6 +4,9 @@ import unittest
 from django.conf import settings
 from django.test import TestCase
 
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import ResponseError
+
 from jobs.models import Job
 from jobs.redis_queue import RedisStreamPublisher, stream_for_lane
 from jobs.worker import Worker
@@ -78,3 +81,72 @@ class RedisPipelineTests(TestCase):
         self.assertIn("Lease expired", job.error)
         self.assertEqual(self.pending_count(stream), 0)
         self.assertEqual(self.redis.xlen(stream), 0)
+
+
+class FlakyRedis:
+    """Proxy around a real (fake) Redis whose first `failures` calls raise `error`."""
+
+    def __init__(self, real, failures, error=None):
+        self._real = real
+        self.failures = failures
+        self._error = error or (lambda: RedisConnectionError("Redis is down"))
+
+    def __getattr__(self, name):
+        attr = getattr(self._real, name)
+        if not callable(attr):
+            return attr
+
+        def call(*args, **kwargs):
+            if self.failures > 0:
+                self.failures -= 1
+                raise self._error()
+            return attr(*args, **kwargs)
+
+        return call
+
+
+@unittest.skipIf(fakeredis is None, "fakeredis not installed (requirements-dev.txt)")
+class RedisOutageTests(TestCase):
+    def setUp(self):
+        self.real = fakeredis.FakeRedis(decode_responses=True)
+        self.job = Job.objects.create(job_type="t")
+        RedisStreamPublisher(client=self.real).publish(str(self.job.pk), priority=5)
+
+    def make_worker(self, redis_client, **kwargs):
+        return Worker(
+            redis_client, consumer="w1", handlers={"t": lambda p: {"ok": True}}, block_ms=10, **kwargs
+        )
+
+    def test_worker_waits_with_growing_delays_then_carries_on(self):
+        waits = []
+        worker = self.make_worker(FlakyRedis(self.real, failures=3), sleep=waits.append)
+
+        worker.run(max_jobs=1)
+
+        self.assertEqual(waits, [1.0, 2.0, 4.0])
+        self.job.refresh_from_db()
+        self.assertEqual(self.job.status, Job.Status.SUCCEEDED)
+
+    def test_wait_never_exceeds_the_maximum(self):
+        waits = []
+        worker = self.make_worker(FlakyRedis(self.real, failures=8), sleep=waits.append)
+
+        worker.run(max_jobs=1)
+
+        self.assertEqual(max(waits), Worker.RECONNECT_MAX)
+
+    def test_worker_can_still_be_stopped_while_redis_is_down(self):
+        worker = self.make_worker(FlakyRedis(self.real, failures=10**6))
+        worker._sleep = lambda seconds: worker.stop()  # "Ctrl+C" during the first wait
+
+        self.assertEqual(worker.run(), 0)  # returns instead of hanging
+
+    def test_worker_recreates_a_consumer_group_that_redis_lost(self):
+        error = lambda: ResponseError("NOGROUP No such key or consumer group")
+        worker = self.make_worker(FlakyRedis(self.real, failures=1, error=error))
+        worker._group_ready = True  # pretend the group existed before Redis was reset
+
+        worker.run(max_jobs=1)
+
+        self.job.refresh_from_db()
+        self.assertEqual(self.job.status, Job.Status.SUCCEEDED)

@@ -22,7 +22,9 @@ import uuid
 from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
+from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import ResponseError
+from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from .metrics import JOB_DURATION, JOB_QUEUE_WAIT, JOBS_PROCESSED, WORKER_BUSY, WORKER_ERRORS
 from .models import Job
@@ -37,6 +39,9 @@ class Outcome(enum.Enum):
 
 
 class Worker:
+    RECONNECT_MIN = 1.0   # seconds to wait after the first Redis failure
+    RECONNECT_MAX = 30.0  # the wait doubles up to this limit
+
     def __init__(
         self,
         redis_client,
@@ -49,6 +54,7 @@ class Worker:
         block_ms: int = 2000,
         claim_idle_ms: int = None,
         reclaim_interval: float = 5.0,
+        sleep=None,
     ):
         self.redis = redis_client
         self.consumer = consumer
@@ -64,6 +70,8 @@ class Worker:
         )
         self.reclaim_interval = reclaim_interval
         self._stop = False
+        self._group_ready = False
+        self._sleep = sleep or self._interruptible_sleep
 
     # --- lifecycle ------------------------------------------------------------
     def install_signal_handlers(self) -> None:
@@ -88,20 +96,50 @@ class Worker:
                     raise
 
     def run(self, max_jobs=None) -> int:
-        """Main loop. Returns the number of messages handled."""
-        self.ensure_group()
+        """Main loop. Returns the number of messages handled.
+
+        Redis outages do not kill the worker: it waits (1s, 2s, 4s ... up to 30s) and
+        carries on once Redis is back, re-creating the consumer group if Redis lost it.
+        """
         handled = 0
         last_reclaim = None
+        backoff = self.RECONNECT_MIN
         logger.info("worker %s listening on %s (group %s)", self.consumer, self.streams, self.group)
         while not self._stop and (max_jobs is None or handled < max_jobs):
-            if last_reclaim is None or time.monotonic() - last_reclaim >= self.reclaim_interval:
-                handled += self._reclaim_stale()
-                last_reclaim = time.monotonic()
-                if max_jobs is not None and handled >= max_jobs:
-                    break
-            handled += self._read_new()
+            try:
+                if not self._group_ready:
+                    self.ensure_group()
+                    self._group_ready = True
+                if last_reclaim is None or time.monotonic() - last_reclaim >= self.reclaim_interval:
+                    handled += self._reclaim_stale()
+                    last_reclaim = time.monotonic()
+                    if max_jobs is not None and handled >= max_jobs:
+                        break
+                handled += self._read_new()
+                backoff = self.RECONNECT_MIN  # a healthy iteration resets the wait
+            except (RedisConnectionError, RedisTimeoutError) as exc:
+                self._group_ready = False
+                logger.warning(
+                    "worker %s: Redis unavailable (%s); retrying in %.0fs", self.consumer, exc, backoff
+                )
+                self._sleep(backoff)
+                backoff = min(backoff * 2, self.RECONNECT_MAX)
+            except ResponseError as exc:
+                if "NOGROUP" not in str(exc):
+                    raise
+                logger.warning("worker %s: consumer group missing (Redis reset?); recreating", self.consumer)
+                self._group_ready = False
         logger.info("worker %s stopped after %s messages", self.consumer, handled)
         return handled
+
+    def _interruptible_sleep(self, seconds: float) -> None:
+        """Sleep, but wake up promptly if a stop (Ctrl+C) is requested."""
+        end = time.monotonic() + seconds
+        while not self._stop:
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.5, remaining))
 
     # --- reading --------------------------------------------------------------
     def _read_new(self) -> int:

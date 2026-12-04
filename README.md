@@ -126,6 +126,7 @@ curl -X POST http://localhost:8000/api/v1/jobs/ -H "Content-Type: application/js
 | Queue state computed at scrape time from Postgres/Redis | Gauges are always accurate and need no instrumentation in every code path |
 | Separate metrics registry per process type | API, worker and relay each expose only what they own |
 | Bounded metric labels | Prevents cardinality explosions from client-supplied values |
+| Workers wait (1s doubling to 30s) and reconnect when Redis is down, recreating the consumer group if needed | A broker restart is an inconvenience, not an outage that needs someone to restart workers |
 | Django 5.2 LTS | Long-term support, stable upgrade path |
 
 ## API keys, rate limits and priorities

@@ -1,2 +1,4 @@
 -r requirements.txt
-fakeredis[lua]>=2.26
+fakeredis>=2.26
+# Optional: add the Lua extra to also run the fake-Redis rate-limiter tests
+# (needs a C compiler on Windows):  pip install "fakeredis[lua]"

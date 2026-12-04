@@ -25,7 +25,7 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options):
         client = redis.Redis.from_url(
-            settings.REDIS_URL, decode_responses=True, socket_timeout=15
+            settings.REDIS_URL, decode_responses=True, socket_timeout=15, socket_connect_timeout=5
         )
         name = options["name"] or f"{socket.gethostname()}-{os.getpid()}"
         worker = Worker(
