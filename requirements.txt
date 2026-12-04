@@ -3,3 +3,4 @@ djangorestframework>=3.16
 drf-spectacular>=0.28
 psycopg[binary]>=3.2
 redis>=5.0
+prometheus-client>=0.20

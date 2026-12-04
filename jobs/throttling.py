@@ -3,6 +3,7 @@ import logging
 from django.conf import settings
 from rest_framework.throttling import BaseThrottle
 
+from .metrics import RATE_LIMITED
 from .models import Client
 from .ratelimit import get_limiter
 
@@ -35,6 +36,8 @@ class ClientRateThrottle(BaseThrottle):
             return True
 
         self._retry_after = None if decision.allowed else decision.retry_after
+        if not decision.allowed:
+            RATE_LIMITED.labels(caller="client" if client is not None else "anon").inc()
         return decision.allowed
 
     def wait(self):

@@ -24,6 +24,7 @@ from django.db import transaction
 from django.utils import timezone
 from redis.exceptions import ResponseError
 
+from .metrics import JOB_DURATION, JOB_QUEUE_WAIT, JOBS_PROCESSED, WORKER_BUSY, WORKER_ERRORS
 from .models import Job
 from .redis_queue import all_streams
 
@@ -147,6 +148,7 @@ class Worker:
             outcome = self.process_delivery(job_id)
         except Exception:
             # e.g. database briefly unavailable: leave pending, it will be redelivered
+            WORKER_ERRORS.inc()
             logger.exception("worker %s: error handling message %s", self.consumer, message_id)
             return
         if outcome is Outcome.ACK:
@@ -175,6 +177,9 @@ class Worker:
                 if job.locked_until is not None and job.locked_until <= timezone.now():
                     # The previous owner never reported back: presume it crashed.
                     job.fail("Lease expired: worker presumed crashed")
+                    JOBS_PROCESSED.labels(
+                        job_type=self._label(job.job_type), outcome="lease_expired"
+                    ).inc()
                     logger.warning("job %s: lease expired, attempt %s failed", job.pk, job.attempts)
                     return Outcome.ACK  # the relay re-queues it after backoff
                 return Outcome.KEEP  # someone is legitimately working on it
@@ -182,22 +187,40 @@ class Worker:
                 return Outcome.ACK  # duplicate delivery of a finished/failed job
             job.start(self.consumer)
             job_type, payload = job.job_type, job.payload
+            wait = max(0.0, (job.started_at - job.run_at).total_seconds())
+
+        JOB_QUEUE_WAIT.observe(wait)
 
         # 2. Run the handler outside any DB transaction (it may take a while).
         logger.info("job %s (%s): attempt %s started", job_uuid, job_type, job.attempts)
+        label = self._label(job_type)
+        error = None
+        result = None
+        WORKER_BUSY.set(1)
+        started = time.perf_counter()
         try:
             handler = self.handlers.get(job_type)
             if handler is None:
                 raise LookupError(f"No handler registered for job type {job_type!r}")
             result = handler(payload)
         except Exception as exc:
-            self._record_failure(job_uuid, f"{type(exc).__name__}: {exc}")
+            error = f"{type(exc).__name__}: {exc}"
+        finally:
+            JOB_DURATION.labels(job_type=label).observe(time.perf_counter() - started)
+            WORKER_BUSY.set(0)
+
+        if error is None:
+            self._record_success(job_uuid, label, result)
         else:
-            self._record_success(job_uuid, result)
+            self._record_failure(job_uuid, label, error)
         return Outcome.ACK
 
+    def _label(self, job_type: str) -> str:
+        """Metric label for a job type. Unknown types share one label to keep cardinality bounded."""
+        return job_type if job_type in self.handlers else "unknown"
+
     # --- recording the outcome, only while we still own the lease -----------------
-    def _record_success(self, job_id, result) -> None:
+    def _record_success(self, job_id, label, result) -> None:
         def apply(job):
             try:
                 json.dumps(result)
@@ -206,14 +229,17 @@ class Worker:
                 return
             job.succeed(result)
 
-        if self._finalize(job_id, apply):
+        job = self._finalize(job_id, label, apply)
+        if job is not None and job.status == Job.Status.SUCCEEDED:
             logger.info("job %s: succeeded", job_id)
 
-    def _record_failure(self, job_id, error: str) -> None:
-        if self._finalize(job_id, lambda job: job.fail(error)):
+    def _record_failure(self, job_id, label, error: str) -> None:
+        job = self._finalize(job_id, label, lambda job: job.fail(error))
+        if job is not None:
             logger.warning("job %s: attempt failed (%s)", job_id, error)
 
-    def _finalize(self, job_id, apply) -> bool:
+    def _finalize(self, job_id, label, apply):
+        """Apply the outcome if we still hold the lease. Returns the job, or None if we lost it."""
         with transaction.atomic():
             job = Job.objects.select_for_update().get(pk=job_id)
             if job.status != Job.Status.RUNNING or job.locked_by != self.consumer:
@@ -221,6 +247,8 @@ class Worker:
                     "job %s: lease lost (status=%s owner=%s); discarding our result",
                     job_id, job.status, job.locked_by,
                 )
-                return False
+                JOBS_PROCESSED.labels(job_type=label, outcome="lease_lost").inc()
+                return None
             apply(job)
-            return True
+        JOBS_PROCESSED.labels(job_type=label, outcome=job.status).inc()
+        return job

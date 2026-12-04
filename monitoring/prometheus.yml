@@ -1,0 +1,26 @@
+# Prometheus scrapes the processes running on your machine through host.docker.internal.
+# Workers and relays pick the first free port from their range, so several can run at once.
+# Targets that are not running simply show as DOWN; the dashboard only counts the UP ones.
+global:
+  scrape_interval: 5s
+
+scrape_configs:
+  - job_name: api
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["host.docker.internal:8000"]
+
+  - job_name: worker
+    static_configs:
+      - targets:
+          - host.docker.internal:9101
+          - host.docker.internal:9102
+          - host.docker.internal:9103
+          - host.docker.internal:9104
+          - host.docker.internal:9105
+
+  - job_name: relay
+    static_configs:
+      - targets:
+          - host.docker.internal:9201
+          - host.docker.internal:9202

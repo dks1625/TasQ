@@ -13,7 +13,7 @@ with retries, backoff, a dead state, and idempotent submission.
 - [x] **Part 3 - Safe multi-relay + operations**: advisory-lock mutual exclusion between relays, republish of messages Redis lost, stream cleanup, dead-job retry API
 - [ ] Part 3b (optional) - Recurring / cron-style schedules
 - [x] **Part 4 - API keys, per-client rate limiting, priority lanes**: hashed keys, tenant isolation, Redis token bucket, strict-priority consumption
-- [ ] Part 5 - Prometheus metrics + Grafana dashboard
+- [x] **Part 5 - Prometheus metrics + Grafana dashboard**: API, worker and relay metrics, queue-state gauges, provisioned 16-panel dashboard
 - [ ] Part 6 - Docker Compose for the full stack, GitHub Actions CI, load + chaos tests, benchmarks
 
 ## Job lifecycle
@@ -123,6 +123,9 @@ curl -X POST http://localhost:8000/api/v1/jobs/ -H "Content-Type: application/js
 | Rate limiter fails open | A limiter outage must not become an API outage |
 | Only a hash of each API key is stored | A database leak does not leak usable keys |
 | Idempotency keys scoped per client (two partial unique constraints) | Clients cannot collide, and NULL-owner rows are still deduplicated |
+| Queue state computed at scrape time from Postgres/Redis | Gauges are always accurate and need no instrumentation in every code path |
+| Separate metrics registry per process type | API, worker and relay each expose only what they own |
+| Bounded metric labels | Prevents cardinality explosions from client-supplied values |
 | Django 5.2 LTS | Long-term support, stable upgrade path |
 
 ## API keys, rate limits and priorities
@@ -143,11 +146,32 @@ curl -X POST http://localhost:8000/api/v1/jobs/ -H "X-API-Key: tq_yourkey" -H "C
 - **Backends:** `RATE_LIMIT_BACKEND=memory` (per process), `redis` (shared across API processes; set by `scripts\env.bat`) or `off`.
 - **Priorities:** `priority` 10, 5 and 0 map to the `high`, `normal` and `low` Redis streams. Workers always drain `high` first, then `normal`, then `low`.
 
+## Monitoring
+
+```bat
+docker compose up -d
+```
+
+This also starts **Prometheus** (http://localhost:9090) and **Grafana** (http://localhost:3000, dashboard **Task Queue**, no login needed to view; admin/admin to edit). Everything is open source and free.
+
+| Process | Metrics URL | Contains |
+|---|---|---|
+| API | `http://localhost:8000/metrics` | request rate and latency, submissions, rate-limit rejections, **queue state read at scrape time** (jobs per status, longest wait, unpublished jobs, Redis stream depth) |
+| Worker | `http://localhost:9101/metrics` (next free port if busy) | outcomes per job type, handler duration, queue-wait time, busy flag |
+| Relay | `http://localhost:9201/metrics` | sweeps, promotions, publications |
+
+Check http://localhost:9090/targets: the API, your workers and your relay should show **UP**. Targets for processes you did not start show DOWN, which is fine.
+
+What the dashboard answers: Is work piling up (longest wait, queue wait p95)? Are jobs failing (success rate, dead jobs, failures by outcome)? Is a worker crashing (`lease_expired`)? Is the relay healthy (unpublished jobs)? Is the API healthy (latency, errors, rate limiting)?
+
+Metric labels are deliberately bounded (URL patterns, handler names, fixed outcomes; unknown job types share one label), so a client cannot blow up Prometheus by inventing job types.
+
 ## Known limitations (on the roadmap)
 
 - No lease heartbeat yet: `JOB_VISIBILITY_TIMEOUT_SECONDS` must exceed your longest job.
 - Strict priority can starve the `low` lane while `high` traffic is constant (an aging or weighted scheme would fix this).
 - Anonymous rate limiting uses the connecting IP; behind a proxy, configure DRF's `NUM_PROXIES`.
+- `/metrics` is unauthenticated; keep it on a private network. There is no alerting yet (Alertmanager rules are a natural next step).
 - The rate limiter fails open: if Redis is down, requests are allowed rather than rejected.
 
 ## Layout
@@ -160,6 +184,9 @@ jobs/services.py   create_job (idempotent), publish_if_due, stats
 jobs/queue.py      Publisher interface
 jobs/redis_queue.py  Redis Streams publisher
 jobs/locking.py    Advisory lock so only one relay sweeps at a time
+jobs/metrics.py    Prometheus metrics (separate registries for API, worker, relay)
+jobs/middleware.py Request counting and timing
+monitoring/        Prometheus config + provisioned Grafana dashboard
 jobs/auth.py       API-key authentication + optional "key required" permission
 jobs/ratelimit.py  Token-bucket limiter (memory + Redis/Lua backends)
 jobs/throttling.py DRF throttle: per client, per IP when anonymous

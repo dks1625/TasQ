@@ -1,7 +1,9 @@
+from django.conf import settings
 from django.db import connection
-from django.http import JsonResponse
+from django.http import Http404, HttpResponse, JsonResponse
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, extend_schema
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
@@ -9,6 +11,7 @@ from rest_framework.response import Response
 
 from . import services
 from .auth import ClientRequiredWhenConfigured
+from .metrics import API_REGISTRY, JOBS_SUBMITTED
 from .models import Client, Job
 from .serializers import JobCreateSerializer, JobSerializer
 from .throttling import ClientRateThrottle
@@ -83,11 +86,13 @@ class JobViewSet(
                 **serializer.validated_data, idempotency_key=key, client=self.current_client()
             )
         except services.IdempotencyConflict:
+            JOBS_SUBMITTED.labels(result="conflict").inc()
             return Response(
                 {"detail": "Idempotency-Key was already used with a different request body."},
                 status=status.HTTP_409_CONFLICT,
             )
 
+        JOBS_SUBMITTED.labels(result="created" if result.created else "replayed").inc()
         data = JobSerializer(result.job).data
         if result.created:
             return Response(data, status=status.HTTP_201_CREATED)
@@ -120,3 +125,10 @@ def healthz(request):
     except Exception:
         return JsonResponse({"status": "unhealthy"}, status=503)
     return JsonResponse({"status": "ok"})
+
+
+def metrics_view(request):
+    """Prometheus scrape endpoint."""
+    if not settings.METRICS_ENABLED:
+        raise Http404
+    return HttpResponse(generate_latest(API_REGISTRY), content_type=CONTENT_TYPE_LATEST)

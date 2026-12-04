@@ -1,4 +1,4 @@
-# Local infrastructure only (the Django app runs on the host for now).
+# Local infrastructure only (the Django app, workers and relay run on the host for now).
 services:
   postgres:
     image: postgres:16-alpine
@@ -20,6 +20,31 @@ services:
     image: redis:7-alpine
     ports:
       - "6379:6379"
+
+  # --- monitoring (open source, free) -----------------------------------------------
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"  # lets the container reach processes on your machine
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_AUTH_ANONYMOUS_ENABLED: "true"      # local demo: dashboards viewable without logging in
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      - prometheus
 
 volumes:
   pgdata:
