@@ -1,137 +1,178 @@
 # TasQ — Background Job Processing Service
 
-TasQ is a background job processing service built with Django, Redis Streams and PostgreSQL. Clients submit jobs through an HTTP API; workers consume and process them with retry handling, lease-based recovery and idempotent submission.
+TasQ is a Django-based background job processing service. It exposes an HTTP API for submitting jobs and uses Redis Streams to deliver work to independent workers, with PostgreSQL as the source of truth.
 
-The project focuses on the reliability problems behind asynchronous processing: duplicate delivery, worker crashes, broker outages and safe retries. It runs locally, with SQLite as the default database and PostgreSQL + Redis available through Docker.
+The implementation focuses on reliable asynchronous execution: safe client retries, at-least-once message delivery, worker crash recovery, retry backoff and protection against stale workers writing results.
 
-## Status
+## What it does
 
-- [x] **Part 1 - Django API**: job model + state machine, idempotent submission, retry/backoff logic, OpenAPI docs, admin, tests
-- [x] **Part 2 - Redis Streams publisher + consumer-group workers**: acks, leases (visibility timeout), crash recovery, graceful shutdown, basic relay loop
-- [ ] Part 3 - Production scheduler (leader election, cron-style schedules, dead-job requeue API)
-- [ ] Part 4 - Priorities and per-client rate limiting
-- [ ] Part 5 - Prometheus metrics + Grafana dashboard
-- [ ] Part 6 - Docker Compose for the full stack, GitHub Actions CI, load + chaos tests, benchmarks
+- **Job API:** submit jobs, inspect individual jobs, list and filter jobs, and view status counts.
+- **Idempotent submission:** an `Idempotency-Key` prevents duplicate jobs; reusing a key with a different request body returns a conflict.
+- **Asynchronous execution:** Redis Streams and consumer groups distribute jobs to worker processes.
+- **Retry handling:** failed jobs are retried with exponential backoff and jitter, up to the configured attempt limit.
+- **Worker recovery:** pending messages can be reclaimed after a worker failure and expired lease.
+- **Lease-safe completion:** a worker can save a result only while it still owns the job lease.
+- **Operational endpoints:** Django admin, OpenAPI/Swagger documentation and a health endpoint.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Client[Client] --> API[Django REST API]
+    API --> DB[(PostgreSQL)]
+    API --> Publisher[Job Publisher]
+    Publisher --> Stream[(Redis Stream)]
+    Stream --> Worker[Worker Consumer Group]
+    Worker --> Handler[Job Handler]
+    Worker --> DB
+    Relay[Relay Process] --> DB
+    Relay --> Stream
+```
+
+PostgreSQL owns job state; Redis carries job identifiers for delivery. This separation means Redis messages can be duplicated or lost without making the broker the source of truth for job status.
 
 ## Job lifecycle
 
 ```mermaid
 stateDiagram-v2
     [*] --> queued
-    queued --> running: worker claims job (attempts + 1)
+    queued --> running: worker claims job
     running --> succeeded
-    running --> failed: error, attempts left
-    running --> dead: error, retries exhausted
-    failed --> queued: backoff elapsed (scheduler)
+    running --> failed: retry available
+    running --> dead: attempts exhausted
+    failed --> queued: retry becomes due
 ```
 
-Illegal moves raise `InvalidTransition`. The database also enforces
-`attempts <= max_attempts` and one job per `Idempotency-Key`.
+1. The API creates the job in the database.
+2. After the transaction commits, the publisher sends the job ID to a Redis Stream.
+3. A worker in the consumer group reads the message, claims the job and acquires a lease.
+4. The handler executes. The result is persisted only if the worker still owns the lease; the stream message is acknowledged after the database commit.
+5. If processing fails, the job is scheduled for retry with backoff, or marked dead when its attempts are exhausted. The relay republishes due work.
+6. If a worker exits unexpectedly, its pending message can be reclaimed after the visibility timeout. The expired lease prevents the old worker from overwriting a later result.
 
-## Quick start (Windows cmd; on macOS/Linux use `source .venv/bin/activate`)
+## Tech stack
+
+| Area | Technology |
+|---|---|
+| API and application | Python, Django, Django REST Framework |
+| Message broker | Redis Streams, consumer groups |
+| Persistent storage | PostgreSQL (SQLite for lightweight local development) |
+| API documentation | OpenAPI / Swagger UI |
+| Local infrastructure | Docker Compose |
+
+## Run locally
+
+The default configuration uses SQLite.
+
+```bash
+uv venv
+```
+
+On Windows:
 
 ```bat
-uv venv
 .venv\Scripts\activate
 uv pip install -r requirements.txt
+python manage.py migrate
+python manage.py test
+python manage.py runserver
+```
 
-python manage.py makemigrations jobs
+On macOS/Linux:
+
+```bash
+source .venv/bin/activate
+uv pip install -r requirements.txt
 python manage.py migrate
 python manage.py test
 python manage.py runserver
 ```
 
 - Swagger UI: http://localhost:8000/api/docs/
-- Admin: `python manage.py createsuperuser`, then http://localhost:8000/admin/
-- Health: http://localhost:8000/healthz
+- Health check: http://localhost:8000/healthz
+- Admin: create an account with `python manage.py createsuperuser`, then visit http://localhost:8000/admin/
 
-Optional PostgreSQL + Redis (needs Docker):
+## Run the worker pipeline
 
-```bat
+For the Redis-backed workflow, start the PostgreSQL and Redis services:
+
+```bash
 docker compose up -d
-set POSTGRES_DB=taskqueue
+```
+
+Then apply migrations and start the application processes. On Windows, activate the virtual environment and run `call scripts\env.bat` in each terminal first.
+
+```bash
 python manage.py migrate
+python manage.py runserver
+python manage.py run_worker
+python manage.py run_relay
 ```
 
-## Run the full pipeline (API + Redis + worker + relay)
+Run the API, worker and relay in separate terminals. Start additional worker processes to scale job consumption.
 
-Open **four** terminals in the project folder (each: `.venv\Scripts\activate`, then `call scripts\env.bat`).
+The repository includes demo handlers to exercise different outcomes:
 
-```bat
-docker compose up -d                  :: once: PostgreSQL + Redis
-python manage.py migrate              :: once
-python manage.py runserver            :: terminal 1: API
-python manage.py run_worker           :: terminal 2: worker (start more to scale out)
-python manage.py run_relay            :: terminal 3: retries + broker-outage recovery
-```
-
-Submit jobs from Swagger (`/api/docs/`) or curl, then watch terminal 2 and `GET /api/v1/jobs/stats/`:
-
-| `job_type` | Behaviour |
+| Job type | Behaviour |
 |---|---|
-| `demo.echo` | Succeeds immediately |
-| `demo.sleep` | Sleeps `payload.seconds` |
-| `demo.flaky` | Fails randomly (`payload.failure_rate`) so you can watch retries |
-| `demo.fail` | Always fails: retries, then `dead` |
-| `demo.crash` | Kills the worker process (debug only): watch the job recover after the lease expires |
+| `demo.echo` | Returns successfully |
+| `demo.sleep` | Sleeps for the number of seconds in `payload.seconds` |
+| `demo.flaky` | Fails randomly according to `payload.failure_rate`, useful for observing retries |
+| `demo.fail` | Always fails and eventually reaches the dead state |
+| `demo.crash` | Terminates the worker process to exercise lease-expiry recovery; debugging use only |
 
-## How a job flows
-
-1. `POST /jobs/` writes the row (`queued`) and, after commit, publishes the id to a Redis Stream.
-2. A worker in the consumer group reads it, locks the row, moves it to `running` and takes a lease.
-3. The handler runs. The result is saved **only if the worker still holds the lease**, then the message is ACKed.
-4. On error: `failed` with a backoff `run_at` (or `dead` if attempts are used up). The relay promotes it back to `queued` and republishes.
-5. If a worker dies mid-job, its message stays pending. After the visibility timeout another worker reclaims it, sees the expired lease, fails that attempt and the normal retry path takes over.
+Submit jobs through Swagger UI or the API.
 
 ## API
 
-| Method | Path | Purpose |
+| Method | Endpoint | Purpose |
 |---|---|---|
-| POST | `/api/v1/jobs/` | Submit a job (`201` new, `200` idempotent replay, `409` key reused with different body) |
-| GET | `/api/v1/jobs/` | List jobs; filter with `?status=` and `?job_type=`; paginated |
-| GET | `/api/v1/jobs/{id}/` | Job details |
-| GET | `/api/v1/jobs/stats/` | Counts per status |
+| POST | `/api/v1/jobs/` | Submit a job |
+| GET | `/api/v1/jobs/` | List jobs; supports `status` and `job_type` filters |
+| GET | `/api/v1/jobs/{id}/` | Retrieve job details |
+| GET | `/api/v1/jobs/stats/` | Get counts grouped by status |
 
-```bat
-curl -X POST http://localhost:8000/api/v1/jobs/ -H "Content-Type: application/json" -H "Idempotency-Key: demo-1" -d "{\"job_type\":\"demo\",\"payload\":{\"n\":1},\"priority\":10}"
+A repeated idempotency key with the same request returns the existing job; using that key with a different request body returns `409 Conflict`.
+
+Example request:
+
+```bash
+curl -X POST http://localhost:8000/api/v1/jobs/ \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: demo-1" \
+  -d '{"job_type":"demo.echo","payload":{"message":"hello"}}'
 ```
 
-## Design decisions
+## Engineering decisions
 
-| Decision | Why |
-|---|---|
-| State machine in code **and** DB constraints | Bugs in one layer cannot corrupt data in the other |
-| Idempotency key + request hash | Client retries are safe; reusing a key with a different body is detected (409) |
-| Publish via `transaction.on_commit`, with `enqueued_at` as an outbox marker | A job is never published before it is committed, and a broker outage never loses a job: the scheduler publishes anything still unpublished |
-| At-least-once delivery | Duplicates are possible, but only a `queued` job can become `running`, so a duplicate delivery is ignored |
-| Retry backoff with full jitter | Avoids synchronized retry storms |
-| Broker behind a tiny `JobPublisher` interface | Redis can be swapped in without touching the API |
-| Partial index on unpublished jobs | Scheduler scans stay cheap as the table grows |
-| Redis Streams + consumer groups | Messages stay pending until ACKed, so a crashed worker cannot lose a job |
-| Postgres is the source of truth, Redis only carries ids | Broker state can be lost or duplicated without corrupting job state |
-| Result saved only if the worker still owns the lease | A slow "zombie" worker cannot overwrite the outcome of the worker that took over |
-| ACK after the DB commit | A crash in between causes a harmless redelivery, never a lost result |
-| Django 5.2 LTS | Long-term support, stable upgrade path |
+- **Database as source of truth:** Redis transports identifiers; job state and results remain in the database.
+- **Idempotency key and request hash:** client retries are safe, while conflicting reuse is detected.
+- **Publish after commit:** a job is not sent to the broker before its database transaction commits.
+- **At-least-once delivery:** duplicate messages are expected and handled through guarded job-state transitions.
+- **Exponential backoff with jitter:** spreads retries instead of creating synchronized retry bursts.
+- **Lease ownership checks:** stale workers cannot overwrite the result after another worker has taken over.
+- **Acknowledgement after persistence:** a message is acknowledged only after the result or failure state has been committed.
+- **Publisher abstraction:** broker publishing is separated from the API's job-creation logic.
 
-## Known limitations (on the roadmap)
+## Scope and operational considerations
 
-- No lease heartbeat yet: `JOB_VISIBILITY_TIMEOUT_SECONDS` must exceed your longest job.
-- One relay process is assumed (a second one is safe but wasteful; leader election comes in Part 3).
-- Priorities are stored and used for relay ordering, but there is a single stream (Part 4 adds priority lanes).
+TasQ is complete for its intended scope: an API-driven background processing service with independent workers, retries, idempotent submission and lease-based recovery. It is a focused implementation rather than a full managed queue platform.
 
-## Layout
+The lease visibility timeout should be configured to exceed the expected duration of a job. The relay is run as a separate process; this implementation does not include relay leader election or lease heartbeats.
+
+## Project structure
 
 ```
-config/            Django project (settings from env vars)
-jobs/models.py     Job model + state machine
-jobs/backoff.py    Exponential backoff with jitter (pure function)
-jobs/services.py   create_job (idempotent), publish_if_due, stats
-jobs/queue.py      Publisher interface
-jobs/redis_queue.py  Redis Streams publisher
-jobs/worker.py     Worker: claim, run, record, ack, crash recovery
-jobs/handlers.py   Job handler registry + demo handlers
-jobs/management/   run_worker, run_relay commands
-scripts/env.bat    Windows helper: point a terminal at Postgres + Redis
-jobs/views.py      REST API
-jobs/tests/        Unit + API tests
+config/                 Django project and settings
+jobs/models.py          Job model and state transitions
+jobs/backoff.py         Exponential backoff with jitter
+jobs/services.py        Job creation, publishing and statistics
+jobs/queue.py           Publisher interface
+jobs/redis_queue.py     Redis Streams publisher
+jobs/worker.py          Worker execution and recovery
+jobs/handlers.py        Handler registry and demo handlers
+jobs/management/        Worker and relay commands
+jobs/views.py           REST API
+jobs/tests/             Unit and API tests
+scripts/env.bat         Windows environment helper
 ```
