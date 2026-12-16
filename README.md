@@ -1,10 +1,8 @@
-# Task Queue Service
+# TasQ — Background Job Processing Service
 
-A small, reliable background-job platform: clients submit jobs over an HTTP API,
-workers process them, and every job moves through an explicit, enforced lifecycle
-with retries, backoff, a dead state, and idempotent submission.
+TasQ is a background job processing service built with Django, Redis Streams and PostgreSQL. Clients submit jobs through an HTTP API; workers consume and process them with retry handling, lease-based recovery and idempotent submission.
 
-100% open source, runs locally for free (SQLite by default, PostgreSQL + Redis via Docker).
+The project focuses on the reliability problems behind asynchronous processing: duplicate delivery, worker crashes, broker outages and safe retries. It runs locally, with SQLite as the default database and PostgreSQL + Redis available through Docker.
 
 ## Status
 
