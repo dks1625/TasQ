@@ -58,72 +58,69 @@ stateDiagram-v2
 |---|---|
 | API and application | Python, Django, Django REST Framework |
 | Message broker | Redis Streams, consumer groups |
-| Persistent storage | PostgreSQL (SQLite for lightweight local development) |
+| Persistent storage | PostgreSQL |
 | API documentation | OpenAPI / Swagger UI |
 | Local infrastructure | Docker Compose |
 
-## Run locally
+## Run locally (Windows)
 
-The default configuration uses SQLite.
+TasQ always uses PostgreSQL for persistent job state and Redis Streams for delivery. There is no SQLite fallback and no environment batch file to remember.
 
-```bash
-uv venv
-```
+### One-command backend startup
 
-On Windows:
+Prerequisites: Docker Desktop, Python, and the project dependencies installed in the virtual environment.
 
 ```bat
 .venv\Scripts\activate
-uv pip install -r requirements.txt
-python manage.py migrate
-python manage.py test
-python manage.py runserver
+pip install -r requirements.txt
+scripts\start.bat
 ```
 
-On macOS/Linux:
+The startup script:
+1. Starts the PostgreSQL and Redis containers.
+2. Waits until both services are ready.
+3. Applies all Django migrations automatically.
+4. Opens separate terminals for the Django API, worker, and relay.
 
-```bash
-source .venv/bin/activate
-uv pip install -r requirements.txt
-python manage.py migrate
-python manage.py test
-python manage.py runserver
-```
+The API is available at http://localhost:8000.
 
 - Swagger UI: http://localhost:8000/api/docs/
 - Health check: http://localhost:8000/healthz
 - Admin: create an account with `python manage.py createsuperuser`, then visit http://localhost:8000/admin/
 
+### Frontend
+
+In a separate terminal:
+
+```bat
+cd frontend
+npm install
+npm run dev
+```
+
+Open the Vite URL shown in the terminal (normally http://localhost:5173/).
+
+### Tests
+
+With PostgreSQL running:
+
+```bat
+python manage.py test
+```
+
+Tests use Django's dedicated test database; your development database is not used for test records.
+
 ## Run the worker pipeline
 
-For the Redis-backed workflow, start the PostgreSQL and Redis services:
+Use `scripts\start.bat` for normal local startup. Do not start Django, worker, or relay before running the script: it starts the infrastructure and applies migrations once before opening the three process terminals.
 
-```bash
-docker compose up -d
+To stop the stack, stop the API, worker, and relay terminals with Ctrl+C, then run:
+
+```bat
+docker compose down
 ```
 
-Then apply migrations and start the application processes. On Windows, activate the virtual environment and run `call scripts\env.bat` in each terminal first.
-
-```bash
-python manage.py migrate
-python manage.py runserver
-python manage.py run_worker
-python manage.py run_relay
-```
-
-Run the API, worker and relay in separate terminals. Start additional worker processes to scale job consumption.
-
-The repository includes demo handlers to exercise different outcomes:
-
-| Job type | Behaviour |
-|---|---|
-| `demo.echo` | Returns successfully |
-| `demo.sleep` | Sleeps for the number of seconds in `payload.seconds` |
-| `demo.flaky` | Fails randomly according to `payload.failure_rate`, useful for observing retries |
-| `demo.fail` | Always fails and eventually reaches the dead state |
-| `demo.crash` | Terminates the worker process to exercise lease-expiry recovery; debugging use only |
-
-Submit jobs through Swagger UI or the API.
+This preserves PostgreSQL and Redis data volumes. Do not use `docker compose down -v` unless you intentionally want to delete the stored data.
 
 ## API
 
@@ -176,5 +173,5 @@ jobs/handlers.py        Handler registry and demo handlers
 jobs/management/        Worker and relay commands
 jobs/views.py           REST API
 jobs/tests/             Unit and API tests
-scripts/env.bat         Windows environment helper
+scripts/start.bat        Windows one-command startup and migration runner
 ```

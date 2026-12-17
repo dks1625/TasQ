@@ -1,8 +1,5 @@
-"""Django settings for the task-queue service.
+"""Django settings for the TasQ job-processing service."""
 
-Everything environment-specific comes from environment variables, so the same
-code runs on a laptop (SQLite, zero setup) and in Docker (PostgreSQL).
-"""
 import os
 from pathlib import Path
 
@@ -11,7 +8,9 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY", "dev-insecure-change-me")
 DEBUG = os.environ.get("DJANGO_DEBUG", "1") == "1"
 ALLOWED_HOSTS = [
-    h for h in os.environ.get("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1").split(",") if h
+    host
+    for host in os.environ.get("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1").split(",")
+    if host
 ]
 
 INSTALLED_APPS = [
@@ -55,27 +54,22 @@ TEMPLATES = [
     },
 ]
 
-# --- Database: PostgreSQL when POSTGRES_DB is set, otherwise SQLite -----------
-if os.environ.get("POSTGRES_DB"):
-    DATABASES = {
-        "default": {
-            "ENGINE": "django.db.backends.postgresql",
-            "NAME": os.environ["POSTGRES_DB"],
-            "USER": os.environ.get("POSTGRES_USER", "taskqueue"),
-            "PASSWORD": os.environ.get("POSTGRES_PASSWORD", "taskqueue"),
-            "HOST": os.environ.get("POSTGRES_HOST", "localhost"),
-            "PORT": os.environ.get("POSTGRES_PORT", "5432"),
-        }
+# PostgreSQL is the only supported database. Defaults match docker-compose.yml
+# so local commands work without sourcing an environment helper first.
+DATABASES = {
+    "default": {
+        "ENGINE": "django.db.backends.postgresql",
+        "NAME": os.environ.get("POSTGRES_DB", "taskqueue"),
+        "USER": os.environ.get("POSTGRES_USER", "taskqueue"),
+        "PASSWORD": os.environ.get("POSTGRES_PASSWORD", "taskqueue"),
+        "HOST": os.environ.get("POSTGRES_HOST", "localhost"),
+        "PORT": os.environ.get("POSTGRES_PORT", "5432"),
+        "CONN_MAX_AGE": 60,
+        "CONN_HEALTH_CHECKS": True,
     }
-else:
-    DATABASES = {
-        "default": {
-            "ENGINE": "django.db.backends.sqlite3",
-            "NAME": BASE_DIR / "db.sqlite3",
-        }
-    }
+}
 
-AUTH_PASSWORD_VALIDATORS = []  # dev project; enable before exposing the admin publicly
+AUTH_PASSWORD_VALIDATORS = []
 
 LANGUAGE_CODE = "en-us"
 TIME_ZONE = "UTC"
@@ -85,34 +79,28 @@ USE_TZ = True
 STATIC_URL = "static/"
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
-# --- Django REST framework ----------------------------------------------------
 REST_FRAMEWORK = {
     "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
     "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
     "PAGE_SIZE": 50,
-    # API is open for now; API-key auth + per-client rate limits come with the
-    # "fairness" phase of the roadmap.
     "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.AllowAny"],
 }
 
 SPECTACULAR_SETTINGS = {
-    "TITLE": "Task Queue API",
+    "TITLE": "TasQ API",
     "DESCRIPTION": "Submit background jobs and track them through their lifecycle.",
     "VERSION": "0.1.0",
     "SERVE_INCLUDE_SCHEMA": False,
 }
 
-# --- Job queue behaviour ------------------------------------------------------
-# Dotted path to the class that pushes job ids onto the broker (Redis comes next).
-JOB_PUBLISHER = os.environ.get("JOB_PUBLISHER", "jobs.queue.LoggingPublisher")
+# Redis Streams is the sole publisher used by the application.
+JOB_PUBLISHER = "jobs.redis_queue.RedisStreamPublisher"
 JOB_DEFAULT_MAX_ATTEMPTS = 3
 JOB_BACKOFF_BASE_SECONDS = 2
 JOB_BACKOFF_CAP_SECONDS = 300
 JOB_VISIBILITY_TIMEOUT_SECONDS = 60
-# Republish queued jobs whose previous broker delivery was not claimed in this window.
 JOB_REPUBLISH_TIMEOUT_SECONDS = int(os.environ.get("JOB_REPUBLISH_TIMEOUT_SECONDS", "120"))
 
-# --- Redis (broker) -----------------------------------------------------------
 REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
 JOB_STREAM = os.environ.get("JOB_STREAM", "taskqueue:jobs")
 JOB_CONSUMER_GROUP = os.environ.get("JOB_CONSUMER_GROUP", "workers")
