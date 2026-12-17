@@ -1,8 +1,8 @@
 """Broker abstraction.
 
-The API only knows about this tiny interface. The Redis Streams implementation
-is the next milestone; until then jobs are just logged, so the Django part can
-be built and tested in isolation.
+The application uses Redis Streams by default. LoggingPublisher remains available
+only as an explicit diagnostic/test implementation; it is never selected by the
+TasQ runtime settings.
 """
 import logging
 from typing import Protocol
@@ -18,7 +18,7 @@ class JobPublisher(Protocol):
 
 
 class LoggingPublisher:
-    """Default publisher: no broker, just logs. Safe for local development."""
+    """Diagnostic publisher that logs instead of delivering to Redis."""
 
     def publish(self, job_id: str, *, priority: int) -> None:
         logger.info("publish job_id=%s priority=%s", job_id, priority)

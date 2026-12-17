@@ -8,8 +8,8 @@ from jobs.services import relay_due_jobs
 
 class Command(BaseCommand):
     help = (
-        "Basic relay loop: promote failed jobs whose backoff elapsed and publish any "
-        "queued job that has not reached the broker yet."
+        "Reconcile queued jobs, recover expired worker leases, promote retries, "
+        "and republish jobs whose Redis delivery is stale."
     )
 
     def add_arguments(self, parser):
@@ -28,9 +28,11 @@ class Command(BaseCommand):
 
         self.stdout.write(self.style.SUCCESS("Relay started."))
         while not stop:
-            promoted, published = relay_due_jobs()
-            if promoted or published:
-                self.stdout.write(f"promoted={promoted} published={published}")
+            recovered_or_promoted, published = relay_due_jobs()
+            if recovered_or_promoted or published:
+                self.stdout.write(
+                    f"recovered_or_promoted={recovered_or_promoted} published={published}"
+                )
             if options["once"]:
                 break
             time.sleep(options["interval"])
