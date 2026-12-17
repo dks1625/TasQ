@@ -10,7 +10,8 @@ The implementation focuses on reliable asynchronous execution: safe client retri
 - **Idempotent submission:** an `Idempotency-Key` prevents duplicate jobs; reusing a key with a different request body returns a conflict.
 - **Asynchronous execution:** Redis Streams and consumer groups distribute jobs to worker processes.
 - **Retry handling:** failed jobs are retried with exponential backoff and jitter, up to the configured attempt limit.
-- **Worker recovery:** pending messages can be reclaimed after a worker failure and expired lease.
+- **Worker recovery:** pending messages can be reclaimed after a worker failure; the database relay also recovers expired leases even if the Redis entry is missing.
+- **Broker reconciliation:** queued jobs whose last Redis delivery was not claimed are republished after a configurable timeout, including jobs whose stream entries were lost.
 - **Lease-safe completion:** a worker can save a result only while it still owns the job lease.
 - **Operational endpoints:** Django admin, OpenAPI/Swagger documentation and a health endpoint.
 
@@ -29,7 +30,7 @@ flowchart LR
     Relay --> Stream
 ```
 
-PostgreSQL owns job state; Redis carries job identifiers for delivery. This separation means Redis messages can be duplicated or lost without making the broker the source of truth for job status.
+PostgreSQL owns job state; Redis carries job identifiers for delivery. The relay periodically reconciles the database with Redis: it republishes stale queued deliveries and recovers expired running leases, so a missing stream entry does not permanently strand a job.
 
 ## Job lifecycle
 
@@ -48,7 +49,8 @@ stateDiagram-v2
 3. A worker in the consumer group reads the message, claims the job and acquires a lease.
 4. The handler executes. The result is persisted only if the worker still owns the lease; the stream message is acknowledged after the database commit.
 5. If processing fails, the job is scheduled for retry with backoff, or marked dead when its attempts are exhausted. The relay republishes due work.
-6. If a worker exits unexpectedly, its pending message can be reclaimed after the visibility timeout. The expired lease prevents the old worker from overwriting a later result.
+6. If a worker exits unexpectedly, its pending message can be reclaimed after the visibility timeout. If the message itself is missing, the relay detects the expired database lease and schedules the normal retry path.
+7. If a queued job remains unclaimed longer than `JOB_REPUBLISH_TIMEOUT_SECONDS` (default: 120), the relay republishes its ID. Duplicate delivery is expected and guarded by the database state transition.
 
 ## Tech stack
 
@@ -158,7 +160,7 @@ curl -X POST http://localhost:8000/api/v1/jobs/ \
 
 TasQ is complete for its intended scope: an API-driven background processing service with independent workers, retries, idempotent submission and lease-based recovery. It is a focused implementation rather than a full managed queue platform.
 
-The lease visibility timeout should be configured to exceed the expected duration of a job. The relay is run as a separate process; this implementation does not include relay leader election or lease heartbeats.
+The lease visibility timeout should be configured to exceed the expected duration of a job. The relay is run as a separate process; this implementation does not include relay leader election or lease heartbeats. Redis AOF persistence is enabled in Compose, with data stored in the `redisdata` volume. The database reconciliation path remains the recovery mechanism if broker entries are nevertheless lost.
 
 ## Project structure
 
