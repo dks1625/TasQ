@@ -1,0 +1,20 @@
+export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "dead";
+export type Job = {
+  id: string;
+  job_type: string;
+  payload: Record<string, unknown>;
+  status: JobStatus;
+  priority: number;
+  attempts: number;
+  max_attempts: number;
+  run_at: string;
+  result: unknown;
+  error: string;
+  idempotency_key: string | null;
+  created_at: string;
+  updated_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+};
+export type JobStats = { total: number; by_status: Record<JobStatus, number> };
+export type Paginated<T> = { count: number; next: string | null; previous: string | null; results: T[] };

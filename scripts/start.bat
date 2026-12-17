@@ -29,10 +29,11 @@ if not defined POSTGRES_READY (
     exit /b 1
 )
 
+
 echo Waiting for Redis...
 set "REDIS_READY="
 for /L %%i in (1,1,30) do (
-    docker compose exec -T redis redis-cli ping 2>nul | findstr /x "PONG" >nul
+    docker compose exec -T redis redis-cli ping >nul 2>&1
     if not errorlevel 1 (
         set "REDIS_READY=1"
         goto :redis_ready
@@ -42,8 +43,10 @@ for /L %%i in (1,1,30) do (
 :redis_ready
 if not defined REDIS_READY (
     echo ERROR: Redis did not become ready within 60 seconds.
+    docker compose logs --tail=30 redis
     exit /b 1
 )
+
 
 echo Applying database migrations...
 "%PYTHON%" manage.py migrate --noinput
