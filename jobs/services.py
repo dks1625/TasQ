@@ -133,6 +133,7 @@ def publish_if_due(job_id, *, stale_before=None) -> bool:
         due.save(update_fields=["enqueued_at", "updated_at"])
         return True
 
+
 def status_counts() -> dict:
     counts = {s.value: 0 for s in Job.Status}
     for row in Job.objects.values("status").annotate(n=Count("id")):
