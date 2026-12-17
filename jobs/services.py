@@ -29,7 +29,12 @@ class CreateResult:
 
 def compute_request_hash(*, job_type, payload, priority, max_attempts) -> str:
     canonical = json.dumps(
-        {"job_type": job_type, "payload": payload, "priority": int(priority), "max_attempts": max_attempts},
+        {
+            "job_type": job_type,
+            "payload": payload,
+            "priority": int(priority),
+            "max_attempts": max_attempts,
+        },
         sort_keys=True,
         separators=(",", ":"),
     )
@@ -45,15 +50,27 @@ def _replayed_job(idempotency_key: str, request_hash: str):
     return existing
 
 
-def create_job(*, job_type, payload=None, priority=Job.Priority.NORMAL, max_attempts=None,
-               run_at=None, idempotency_key=None) -> CreateResult:
-    """Create a job exactly once per idempotency key."""
+def create_job(
+    *,
+    job_type,
+    payload=None,
+    priority=Job.Priority.NORMAL,
+    max_attempts=None,
+    run_at=None,
+    idempotency_key=None,
+) -> CreateResult:
+    """Create a job exactly once per idempotency key.
+
+    Safe under retries and races: the unique constraint on idempotency_key is the
+    final arbiter, so two concurrent identical requests produce one job.
+    """
     payload = payload if payload is not None else {}
     max_attempts = max_attempts or settings.JOB_DEFAULT_MAX_ATTEMPTS
     run_at = run_at or timezone.now()
     request_hash = compute_request_hash(
         job_type=job_type, payload=payload, priority=priority, max_attempts=max_attempts
     )
+
     if idempotency_key:
         existing = _replayed_job(idempotency_key, request_hash)
         if existing is not None:
@@ -62,20 +79,25 @@ def create_job(*, job_type, payload=None, priority=Job.Priority.NORMAL, max_atte
     try:
         with transaction.atomic():
             job = Job.objects.create(
-                job_type=job_type, payload=payload, priority=priority,
-                max_attempts=max_attempts, run_at=run_at,
-                idempotency_key=idempotency_key or None, request_hash=request_hash,
+                job_type=job_type,
+                payload=payload,
+                priority=priority,
+                max_attempts=max_attempts,
+                run_at=run_at,
+                idempotency_key=idempotency_key or None,
+                request_hash=request_hash,
             )
-            # Fast path after commit; the relay is the durable fallback.
+            # Publish only after the row is durably committed.
             transaction.on_commit(partial(publish_if_due, job.pk))
     except IntegrityError:
         if not idempotency_key:
             raise
-        existing = _replayed_job(idempotency_key, request_hash)
+        existing = _replayed_job(idempotency_key, request_hash)  # lost a race
         if existing is None:
             raise
         return CreateResult(existing, created=False)
-    return CreateResult(job=job, created=True)
+
+    return CreateResult(job, created=True)
 
 
 def publish_if_due(job_id, *, stale_before=None) -> bool:
@@ -92,7 +114,11 @@ def publish_if_due(job_id, *, stale_before=None) -> bool:
     with transaction.atomic():
         due = (
             Job.objects.select_for_update()
-            .filter(pk=job_id, status=Job.Status.QUEUED, run_at__lte=now)
+            .filter(
+                pk=job_id,
+                status=Job.Status.QUEUED,
+                run_at__lte=now,
+            )
             .filter(eligible_delivery)
             .first()
         )
@@ -106,7 +132,6 @@ def publish_if_due(job_id, *, stale_before=None) -> bool:
         due.enqueued_at = timezone.now()
         due.save(update_fields=["enqueued_at", "updated_at"])
         return True
-
 
 def status_counts() -> dict:
     counts = {s.value: 0 for s in Job.Status}
@@ -143,14 +168,19 @@ def relay_due_jobs(*, limit: int = 100) -> tuple:
         failed_due = list(
             Job.objects.select_for_update(skip_locked=True)
             .filter(status=Job.Status.FAILED, run_at__lte=now)
-            .order_by("run_at")[:max(0, limit - recovered)]
+            .order_by("run_at")[: max(0, limit - recovered)]
         )
         for job in failed_due:
             job.requeue()
 
-    stale_before = now - timedelta(seconds=settings.JOB_REPUBLISH_TIMEOUT_SECONDS)
+    stale_before = now - timedelta(
+        seconds=settings.JOB_REPUBLISH_TIMEOUT_SECONDS
+    )
     to_publish = list(
-        Job.objects.filter(status=Job.Status.QUEUED, run_at__lte=now)
+        Job.objects.filter(
+            status=Job.Status.QUEUED,
+            run_at__lte=now,
+        )
         .filter(Q(enqueued_at__isnull=True) | Q(enqueued_at__lte=stale_before))
         .order_by("-priority", "run_at")
         .values_list("pk", flat=True)[:limit]
