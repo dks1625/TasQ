@@ -3,11 +3,12 @@ import hashlib
 import json
 import logging
 from dataclasses import dataclass
+from datetime import timedelta
 from functools import partial
 
 from django.conf import settings
 from django.db import IntegrityError, transaction
-from django.db.models import Count
+from django.db.models import Count, Q
 from django.utils import timezone
 
 from .models import Job
@@ -28,12 +29,7 @@ class CreateResult:
 
 def compute_request_hash(*, job_type, payload, priority, max_attempts) -> str:
     canonical = json.dumps(
-        {
-            "job_type": job_type,
-            "payload": payload,
-            "priority": int(priority),
-            "max_attempts": max_attempts,
-        },
+        {"job_type": job_type, "payload": payload, "priority": int(priority), "max_attempts": max_attempts},
         sort_keys=True,
         separators=(",", ":"),
     )
@@ -49,27 +45,15 @@ def _replayed_job(idempotency_key: str, request_hash: str):
     return existing
 
 
-def create_job(
-    *,
-    job_type,
-    payload=None,
-    priority=Job.Priority.NORMAL,
-    max_attempts=None,
-    run_at=None,
-    idempotency_key=None,
-) -> CreateResult:
-    """Create a job exactly once per idempotency key.
-
-    Safe under retries and races: the unique constraint on idempotency_key is the
-    final arbiter, so two concurrent identical requests produce one job.
-    """
+def create_job(*, job_type, payload=None, priority=Job.Priority.NORMAL, max_attempts=None,
+               run_at=None, idempotency_key=None) -> CreateResult:
+    """Create a job exactly once per idempotency key."""
     payload = payload if payload is not None else {}
     max_attempts = max_attempts or settings.JOB_DEFAULT_MAX_ATTEMPTS
     run_at = run_at or timezone.now()
     request_hash = compute_request_hash(
         job_type=job_type, payload=payload, priority=priority, max_attempts=max_attempts
     )
-
     if idempotency_key:
         existing = _replayed_job(idempotency_key, request_hash)
         if existing is not None:
@@ -78,50 +62,50 @@ def create_job(
     try:
         with transaction.atomic():
             job = Job.objects.create(
-                job_type=job_type,
-                payload=payload,
-                priority=priority,
-                max_attempts=max_attempts,
-                run_at=run_at,
-                idempotency_key=idempotency_key or None,
-                request_hash=request_hash,
+                job_type=job_type, payload=payload, priority=priority,
+                max_attempts=max_attempts, run_at=run_at,
+                idempotency_key=idempotency_key or None, request_hash=request_hash,
             )
-            # Publish only after the row is durably committed.
+            # Fast path after commit; the relay is the durable fallback.
             transaction.on_commit(partial(publish_if_due, job.pk))
     except IntegrityError:
         if not idempotency_key:
             raise
-        existing = _replayed_job(idempotency_key, request_hash)  # lost a race
+        existing = _replayed_job(idempotency_key, request_hash)
         if existing is None:
             raise
         return CreateResult(existing, created=False)
+    return CreateResult(job=job, created=True)
 
-    return CreateResult(job, created=True)
 
+def publish_if_due(job_id, *, stale_before=None) -> bool:
+    """Publish a due queued job if it is unpublished or its prior delivery is stale.
 
-def publish_if_due(job_id) -> bool:
-    """Push a queued, due, unpublished job to the broker. Never raises.
-
-    If the broker is down the job simply stays `enqueued_at IS NULL`, and the
-    scheduler (next milestone) will publish it later. A job can occasionally be
-    published twice (at-least-once); workers guard against that because only a
-    `queued` job can transition to `running`.
+    The row lock serializes concurrent relay sweeps. A crash after XADD but before
+    saving enqueued_at can still produce a duplicate, so delivery is at-least-once.
     """
-    due = Job.objects.filter(
-        pk=job_id,
-        status=Job.Status.QUEUED,
-        enqueued_at__isnull=True,
-        run_at__lte=timezone.now(),
-    ).first()
-    if due is None:
-        return False
-    try:
-        get_publisher().publish(str(due.pk), priority=int(due.priority))
-    except Exception:
-        logger.exception("Could not publish job %s; scheduler will retry", job_id)
-        return False
-    Job.objects.filter(pk=job_id, enqueued_at__isnull=True).update(enqueued_at=timezone.now())
-    return True
+    now = timezone.now()
+    eligible_delivery = Q(enqueued_at__isnull=True)
+    if stale_before is not None:
+        eligible_delivery |= Q(enqueued_at__lte=stale_before)
+
+    with transaction.atomic():
+        due = (
+            Job.objects.select_for_update()
+            .filter(pk=job_id, status=Job.Status.QUEUED, run_at__lte=now)
+            .filter(eligible_delivery)
+            .first()
+        )
+        if due is None:
+            return False
+        try:
+            get_publisher().publish(str(due.pk), priority=int(due.priority))
+        except Exception:
+            logger.exception("Could not publish job %s; relay will retry", job_id)
+            return False
+        due.enqueued_at = timezone.now()
+        due.save(update_fields=["enqueued_at", "updated_at"])
+        return True
 
 
 def status_counts() -> dict:
@@ -132,32 +116,46 @@ def status_counts() -> dict:
 
 
 def relay_due_jobs(*, limit: int = 100) -> tuple:
-    """One relay sweep. Returns (promoted, published).
+    """Run one DB-to-Redis reconciliation sweep; return (recovered_or_promoted, published).
 
-    1. failed jobs whose backoff has elapsed go back to `queued` (retry);
-    2. every due `queued` job that has not reached the broker yet is published.
-
-    Step 2 is what makes broker outages and crashed-before-publish requests safe:
-    the database row is the durable record, publishing is retried until it works.
-    A job may occasionally be published twice (at-least-once); workers tolerate that.
+    Expired RUNNING leases are failed even if their Redis entry disappeared. Due
+    failures are requeued. Queued jobs are republished if their last delivery is
+    older than JOB_REPUBLISH_TIMEOUT_SECONDS, covering lost stream entries.
     """
     now = timezone.now()
+    recovered = 0
+
+    with transaction.atomic():
+        expired_running = list(
+            Job.objects.select_for_update(skip_locked=True)
+            .filter(
+                status=Job.Status.RUNNING,
+                locked_until__isnull=False,
+                locked_until__lte=now,
+            )
+            .order_by("locked_until")[:limit]
+        )
+        for job in expired_running:
+            job.fail("Lease expired: worker presumed crashed", now=now)
+        recovered = len(expired_running)
 
     with transaction.atomic():
         failed_due = list(
             Job.objects.select_for_update(skip_locked=True)
             .filter(status=Job.Status.FAILED, run_at__lte=now)
-            .order_by("run_at")[:limit]
+            .order_by("run_at")[:max(0, limit - recovered)]
         )
         for job in failed_due:
             job.requeue()
 
+    stale_before = now - timedelta(seconds=settings.JOB_REPUBLISH_TIMEOUT_SECONDS)
     to_publish = list(
-        Job.objects.filter(
-            status=Job.Status.QUEUED, enqueued_at__isnull=True, run_at__lte=now
-        )
+        Job.objects.filter(status=Job.Status.QUEUED, run_at__lte=now)
+        .filter(Q(enqueued_at__isnull=True) | Q(enqueued_at__lte=stale_before))
         .order_by("-priority", "run_at")
         .values_list("pk", flat=True)[:limit]
     )
-    published = sum(1 for pk in to_publish if publish_if_due(pk))
-    return len(failed_due), published
+    published = sum(
+        1 for pk in to_publish if publish_if_due(pk, stale_before=stale_before)
+    )
+    return recovered + len(failed_due), published
