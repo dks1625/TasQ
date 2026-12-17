@@ -5,7 +5,7 @@ from django.utils import timezone
 
 from jobs.models import Job
 from jobs.services import relay_due_jobs
-from jobs.tests.helpers import RecordingPublisher
+from jobs.tests.helpers import FailingPublisher, RecordingPublisher
 
 
 @override_settings(
@@ -54,6 +54,18 @@ class RelayTests(TestCase):
         Job.objects.create(job_type="t", enqueued_at=timezone.now())
         self.assertEqual(relay_due_jobs(), (0, 0))
         self.assertEqual(RecordingPublisher.published, [])
+
+    def test_broker_failure_leaves_job_unpublished_for_next_sweep(self):
+        job = Job.objects.create(job_type="t")
+        with override_settings(JOB_PUBLISHER="jobs.tests.helpers.FailingPublisher"):
+            self.assertEqual(relay_due_jobs(), (0, 0))
+        job.refresh_from_db()
+        self.assertIsNone(job.enqueued_at)
+
+        with override_settings(JOB_PUBLISHER="jobs.tests.helpers.RecordingPublisher"):
+            self.assertEqual(relay_due_jobs(), (0, 1))
+        job.refresh_from_db()
+        self.assertIsNotNone(job.enqueued_at)
 
     def test_stale_published_job_is_republished(self):
         old_delivery = timezone.now() - timedelta(seconds=121)
